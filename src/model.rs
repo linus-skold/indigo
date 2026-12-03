@@ -181,8 +181,15 @@ impl Model {
         }
     }
 
-    /// Switch the active workspace of one monitor. Other monitors do not change.
-    pub fn switch(&mut self, monitor: &str, ws: usize) -> Vec<Action> {
+    /// Give up a hide: the window stays tracked but is no longer marked hidden.
+    pub fn unmark_hidden(&mut self, hwnd: Hwnd) -> bool {
+        self.hidden.remove(&hwnd)
+    }
+
+    /// Switch the active workspace of one monitor.
+    /// `visible` tells if a window is visible now. The model hides only visible windows.
+    /// A window that is not visible (for example a tray app) is never marked hidden. Other monitors do not change.
+    pub fn switch(&mut self, monitor: &str, ws: usize, visible: &dyn Fn(Hwnd) -> bool) -> Vec<Action> {
         let Some(mi) = self.index(monitor) else {
             return Vec::new();
         };
@@ -193,7 +200,7 @@ impl Model {
         let old = self.monitors[mi].active;
         self.monitors[mi].active = ws - 1;
         for &w in &self.monitors[mi].spaces[old] {
-            if self.hidden.insert(w) {
+            if visible(w) && self.hidden.insert(w) {
                 actions.push(Action::Hide(w));
             }
         }
@@ -209,7 +216,7 @@ impl Model {
     }
 
     /// Move a window to workspace `ws` on its own monitor.
-    pub fn move_window(&mut self, hwnd: Hwnd, ws: usize) -> Vec<Action> {
+    pub fn move_window(&mut self, hwnd: Hwnd, ws: usize, visible: &dyn Fn(Hwnd) -> bool) -> Vec<Action> {
         if !(1..=WORKSPACE_COUNT).contains(&ws) {
             return Vec::new();
         }
@@ -227,7 +234,7 @@ impl Model {
                 actions.push(Action::Show(hwnd));
             }
         } else {
-            if self.hidden.insert(hwnd) {
+            if visible(hwnd) && self.hidden.insert(hwnd) {
                 actions.push(Action::Hide(hwnd));
             }
             if let Some(&w) = self.monitors[mi].spaces[self.monitors[mi].active].last() {
@@ -250,6 +257,10 @@ impl Model {
 mod tests {
     use super::*;
 
+    fn up(_: Hwnd) -> bool {
+        true
+    }
+
     fn two() -> Model {
         let mut m = Model::new();
         m.set_monitors(&["A".to_string(), "B".to_string()]);
@@ -262,9 +273,9 @@ mod tests {
         m.assign(1, "A");
         m.assign(2, "A");
         m.assign(10, "B");
-        m.move_window(2, 2); // hidden on A
+        m.move_window(2, 2, &up); // hidden on A
         assert_eq!(m.hidden_windows(), vec![2]);
-        let acts = m.switch("A", 2);
+        let acts = m.switch("A", 2, &up);
         assert_eq!(acts, vec![Action::Hide(1), Action::Show(2), Action::Focus(2)]);
         assert_eq!(m.active("A"), Some(2));
         assert_eq!(m.active("B"), Some(1));
@@ -276,17 +287,17 @@ mod tests {
     fn switch_to_active_is_noop() {
         let mut m = two();
         m.assign(1, "A");
-        assert!(m.switch("A", 1).is_empty());
-        assert!(m.switch("A", 0).is_empty());
-        assert!(m.switch("A", 10).is_empty());
-        assert!(m.switch("missing", 2).is_empty());
+        assert!(m.switch("A", 1, &up).is_empty());
+        assert!(m.switch("A", 0, &up).is_empty());
+        assert!(m.switch("A", 10, &up).is_empty());
+        assert!(m.switch("missing", 2, &up).is_empty());
     }
 
     #[test]
     fn switch_to_empty_workspace_has_no_focus() {
         let mut m = two();
         m.assign(1, "A");
-        assert_eq!(m.switch("A", 3), vec![Action::Hide(1)]);
+        assert_eq!(m.switch("A", 3, &up), vec![Action::Hide(1)]);
     }
 
     #[test]
@@ -294,22 +305,22 @@ mod tests {
         let mut m = two();
         m.assign(1, "A");
         m.assign(2, "A");
-        let acts = m.move_window(2, 4);
+        let acts = m.move_window(2, 4, &up);
         assert_eq!(acts, vec![Action::Hide(2), Action::Focus(1)]);
         assert_eq!(m.workspace_of(2), Some(4));
         assert!(m.is_hidden(2));
         // Move it back to the active workspace.
-        assert_eq!(m.move_window(2, 1), vec![Action::Show(2)]);
+        assert_eq!(m.move_window(2, 1, &up), vec![Action::Show(2)]);
         assert!(!m.is_hidden(2));
         // Same workspace: no-op.
-        assert!(m.move_window(2, 1).is_empty());
+        assert!(m.move_window(2, 1, &up).is_empty());
     }
 
     #[test]
     fn window_moved_between_monitors() {
         let mut m = two();
         m.assign(1, "A");
-        m.switch("B", 3);
+        m.switch("B", 3, &up);
         assert!(m.assign(1, "A").is_empty());
         assert!(m.assign(1, "B").is_empty());
         assert_eq!(m.monitor_of(1), Some("B"));
@@ -321,11 +332,11 @@ mod tests {
     fn window_destroyed_while_hidden() {
         let mut m = two();
         m.assign(1, "A");
-        m.switch("A", 2);
+        m.switch("A", 2, &up);
         assert!(m.is_hidden(1));
         assert!(m.remove(1));
         assert!(!m.is_hidden(1));
-        assert!(m.switch("A", 1).is_empty());
+        assert!(m.switch("A", 1, &up).is_empty());
         assert!(!m.remove(1));
     }
 
@@ -334,9 +345,9 @@ mod tests {
         let mut m = two();
         m.assign(1, "A");
         m.assign(2, "A");
-        m.switch("A", 2);
+        m.switch("A", 2, &up);
         assert_eq!(m.prune(|w| w != 1), vec![1]);
-        assert_eq!(m.switch("A", 1), vec![Action::Show(2), Action::Focus(2)]);
+        assert_eq!(m.switch("A", 1, &up), vec![Action::Show(2), Action::Focus(2)]);
     }
 
     #[test]
@@ -345,8 +356,8 @@ mod tests {
         m.assign(1, "B");
         m.assign(2, "B");
         m.assign(3, "A");
-        m.move_window(2, 5);
-        m.switch("A", 2);
+        m.move_window(2, 5, &up);
+        m.switch("A", 2, &up);
         assert_eq!(m.hidden_windows(), vec![2, 3]);
         let acts = m.set_monitors(&["A".to_string()]);
         assert_eq!(acts, vec![Action::Show(2)]);
@@ -360,7 +371,7 @@ mod tests {
     #[test]
     fn added_monitor_starts_on_workspace_one() {
         let mut m = two();
-        m.switch("A", 4);
+        m.switch("A", 4, &up);
         m.set_monitors(&["A".to_string(), "B".to_string(), "C".to_string()]);
         assert_eq!(m.active("A"), Some(4));
         assert_eq!(m.active("C"), Some(1));
@@ -372,20 +383,43 @@ mod tests {
         m.assign(1, "A");
         m.assign(2, "A");
         m.touch(1);
-        m.switch("A", 2);
+        m.switch("A", 2, &up);
 
         // Window 1 was the most recent, so it gets the focus.
         assert_eq!(
-            m.switch("A", 1),
+            m.switch("A", 1, &up),
             vec![Action::Show(2), Action::Show(1), Action::Focus(1)]
         );
+    }
+
+    #[test]
+    fn invisible_windows_are_not_hidden() {
+        let mut m = two();
+        m.assign(1, "A");
+        m.assign(2, "A");
+        let acts = m.switch("A", 2, &|w| w != 1);
+        assert_eq!(acts, vec![Action::Hide(2)]);
+        assert!(!m.is_hidden(1));
+        assert!(m.move_window(1, 3, &|_| false).is_empty());
+        assert!(!m.is_hidden(1));
+    }
+
+    #[test]
+    fn unmark_hidden_keeps_window_tracked() {
+        let mut m = two();
+        m.assign(1, "A");
+        m.switch("A", 2, &up);
+        assert!(m.unmark_hidden(1));
+        assert!(m.is_tracked(1));
+        assert!(m.hidden_windows().is_empty());
+        assert!(m.switch("A", 1, &up).iter().all(|a| !matches!(a, Action::Show(_))));
     }
 
     #[test]
     fn show_all_clears_hidden() {
         let mut m = two();
         m.assign(1, "A");
-        m.switch("A", 2);
+        m.switch("A", 2, &up);
         assert_eq!(m.show_all(), vec![Action::Show(1)]);
         assert!(m.hidden_windows().is_empty());
     }

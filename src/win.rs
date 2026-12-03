@@ -1,6 +1,8 @@
 //! Win32 layer: monitors, window events, hotkeys, tray icon, and action execution.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -29,11 +31,14 @@ const ID_PREV: i32 = 300;
 const ID_NEXT: i32 = 301;
 
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_APP_EVENT: u32 = WM_APP + 2;
 const MENU_EXIT: usize = 1;
+const TIMER_VERIFY: usize = 1;
+const MAX_REHIDE: u32 = 3;
 
 /// Mirror of the hidden windows. Exit paths, the panic hook and the console
 /// handler use this list. They run when the app state may be locked or gone.
-static HIDDEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static HIDDEN: Mutex<Vec<HiddenEntry>> = Mutex::new(Vec::new());
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 const TRAY_ID: u32 = 1;
 
@@ -46,6 +51,8 @@ thread_local! {
 struct App {
     model: Model,
     overlay: Overlay,
+    /// Per window: start of the try window and number of re-hides.
+    rehide: HashMap<Hwnd, (Instant, u32)>,
 }
 
 fn hw(h: Hwnd) -> HWND {
@@ -68,18 +75,38 @@ fn alive(h: Hwnd) -> bool {
 
 // ---- Hidden window list: shared state, file and restore ----
 
-fn lock_hidden() -> std::sync::MutexGuard<'static, Vec<isize>> {
+fn lock_hidden() -> std::sync::MutexGuard<'static, Vec<HiddenEntry>> {
     HIDDEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn sync_hidden(model: &Model) {
-    let list = model.hidden_windows();
-    *lock_hidden() = list.clone();
+/// Write the list of hidden windows (with PIDs) to the mirror and to hidden.json.
+fn sync_hidden(list: &[Hwnd]) {
     let entries: Vec<HiddenEntry> = list
         .iter()
         .map(|&h| HiddenEntry { hwnd: h, pid: pid_of(hw(h)) })
         .collect();
     util::save_hidden(&entries);
+    *lock_hidden() = entries;
+}
+
+/// Show a window only if the window still has the same owner process (HWND reuse).
+fn same_window(e: &HiddenEntry) -> bool {
+    alive(e.hwnd) && (e.pid == 0 || pid_of(hw(e.hwnd)) == e.pid)
+}
+
+thread_local! {
+    /// Windows that we showed a short time ago. A show is asynchronous, so
+    /// `IsWindowVisible` can still be false for a short time.
+    static RECENT_SHOWN: RefCell<HashMap<Hwnd, Instant>> = RefCell::new(HashMap::new());
+}
+const SHOW_GRACE: Duration = Duration::from_millis(750);
+
+fn is_visible(h: Hwnd) -> bool {
+    let shown = unsafe { IsWindowVisible(hw(h)).as_bool() };
+    shown
+        || RECENT_SHOWN
+            .try_with(|r| r.borrow().get(&h).is_some_and(|t| t.elapsed() < SHOW_GRACE))
+            .unwrap_or(false)
 }
 
 fn set_visible(h: Hwnd, visible: bool) {
@@ -88,6 +115,7 @@ fn set_visible(h: Hwnd, visible: bool) {
     }
     let flag = if visible { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
     // SetWindowPos keeps the minimized and maximized state of the window.
+    // SWP_ASYNCWINDOWPOS: a hung app must not block this thread or the exit path.
     let r = unsafe {
         SetWindowPos(
             hw(h),
@@ -96,37 +124,40 @@ fn set_visible(h: Hwnd, visible: bool) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | flag,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | flag,
         )
     };
     if let Err(e) = r {
         log::warn!("cannot {} window {h:#x}: {e}", if visible { "show" } else { "hide" });
-    } else if !visible && unsafe { IsWindowVisible(hw(h)).as_bool() } {
-        log::warn!("window {h:#x} is still visible after hide (elevated window?)");
     }
+    let _ = RECENT_SHOWN.try_with(|m| {
+        if visible {
+            m.borrow_mut().insert(h, Instant::now());
+        } else {
+            m.borrow_mut().remove(&h);
+        }
+    });
 }
 
 /// Show every window that the app hid. This needs no app state.
 pub fn restore_all_hidden() {
     let list = std::mem::take(&mut *lock_hidden());
-    for h in list {
-        set_visible(h, true);
+    for e in list.iter().filter(|e| same_window(e)) {
+        set_visible(e.hwnd, true);
     }
     util::save_hidden(&[]);
 }
 
 /// Crash recovery. Show windows that a dead instance left hidden.
 fn recover_from_file() {
-    let entries = util::load_hidden();
-    for e in entries {
-        if alive(e.hwnd) && pid_of(hw(e.hwnd)) == e.pid {
+    for e in util::load_hidden() {
+        if same_window(&e) {
             log::info!("recover window {:#x}", e.hwnd);
             set_visible(e.hwnd, true);
         }
     }
     util::save_hidden(&[]);
 }
-
 pub fn remove_tray() {
     let h = MAIN_HWND.load(Ordering::SeqCst);
     if h != 0 {
@@ -237,28 +268,80 @@ fn is_manageable(h: HWND) -> bool {
 // ---- App logic ----
 
 impl App {
-    fn run(&mut self, actions: Vec<Action>) {
+    /// Change the model with `f`, then run the actions that it returns.
+    /// Before the actions run, the saved list holds the old and the new hidden windows.
+    /// A hang or a crash during the actions then cannot lose a window.
+    fn apply(&mut self, f: impl FnOnce(&mut Model) -> Vec<Action>) {
+        let before = self.model.hidden_windows();
+        let actions = f(&mut self.model);
+        let after = self.model.hidden_windows();
         if actions.is_empty() {
+            if before != after {
+                sync_hidden(&after);
+            }
             return;
         }
-        // Write the list before any hide. A crash then leaves a usable file.
-        sync_hidden(&self.model);
+        let mut both = before;
+        both.extend(after.iter().copied());
+        both.sort_unstable();
+        both.dedup();
+        sync_hidden(&both);
+        let mut hid = false;
         for a in actions {
             match a {
-                Action::Hide(h) => set_visible(h, false),
+                Action::Hide(h) => {
+                    hid = true;
+                    set_visible(h, false)
+                }
                 Action::Show(h) => set_visible(h, true),
                 Action::Focus(h) => focus(h),
             }
         }
+        if both != after {
+            sync_hidden(&after);
+        }
+        if hid {
+            // Check later that the hide worked. Hides are asynchronous.
+            unsafe { SetTimer(Some(hw(MAIN_HWND.load(Ordering::SeqCst))), TIMER_VERIFY, 300, None) };
+        }
     }
 
+    /// Hide a window again that an app showed, or that did not hide.
+    /// After `MAX_REHIDE` tries in a short time, give up and keep the window visible.
+    fn rehide(&mut self, id: Hwnd) {
+        let now = Instant::now();
+        let e = self.rehide.entry(id).or_insert((now, 0));
+        if e.0.elapsed() > Duration::from_secs(5) {
+            *e = (now, 0);
+        }
+        e.1 += 1;
+        if e.1 > MAX_REHIDE {
+            if e.1 == MAX_REHIDE + 1 {
+                log::warn!("window {id:#x} does not stay hidden (elevated or self-showing): give up");
+            }
+            self.apply(|m| {
+                m.unmark_hidden(id);
+                Vec::new()
+            });
+            return;
+        }
+        self.apply(|_| vec![Action::Hide(id)]);
+    }
+
+    /// Timer: find windows that the model calls hidden but that are visible.
+    fn verify_hidden(&mut self) {
+        for id in self.model.hidden_windows() {
+            if alive(id) && unsafe { IsWindowVisible(hw(id)).as_bool() } {
+                self.rehide(id);
+            }
+        }
+    }
     fn refresh_monitors(&mut self) {
         let names: Vec<String> = enum_monitors().into_iter().filter_map(monitor_name).collect();
         if names.is_empty() {
             return;
         }
-        let acts = self.model.set_monitors(&names);
-        self.run(acts);
+        self.apply(|m| m.set_monitors(&names));
         self.scan();
     }
 
@@ -286,7 +369,7 @@ impl App {
         if self.model.is_hidden(id) {
             // An app showed a window that we hid. Hide it again.
             if unsafe { IsWindowVisible(h).as_bool() } {
-                self.run(vec![Action::Hide(id)]);
+                self.rehide(id);
             }
             return;
         }
@@ -298,8 +381,7 @@ impl App {
             return;
         }
         if let Some(name) = monitor_of_window(h) {
-            let acts = self.model.assign(id, &name);
-            self.run(acts);
+            self.apply(|m| m.assign(id, &name));
         }
     }
 
@@ -324,11 +406,10 @@ impl App {
             log::info!("window {h:#x} died");
         }
         let before = self.model.active(monitor);
-        let acts = self.model.switch(monitor, ws);
+        self.apply(|m| m.switch(monitor, ws, &is_visible));
         if self.model.active(monitor) == before {
             return;
         }
-        self.run(acts);
         if let Some((hm, area)) = find_monitor(monitor) {
             self.overlay.show(hm, area, ws);
         }
@@ -342,8 +423,7 @@ impl App {
             i if (ID_SWITCH + 1..=ID_SWITCH + n).contains(&i) => self.switch(&mon, (i - ID_SWITCH) as usize),
             i if (ID_MOVE + 1..=ID_MOVE + n).contains(&i) => {
                 let fg = unsafe { GetForegroundWindow() };
-                let acts = self.model.move_window(id_of(fg), (i - ID_MOVE) as usize);
-                self.run(acts);
+                self.apply(|m| m.move_window(id_of(fg), (i - ID_MOVE) as usize, &is_visible));
             }
             ID_PREV => self.switch(&mon, (active + WORKSPACE_COUNT - 2) % WORKSPACE_COUNT + 1),
             ID_NEXT => self.switch(&mon, active % WORKSPACE_COUNT + 1),
@@ -355,10 +435,11 @@ impl App {
         let id = id_of(h);
         match event {
             EVENT_OBJECT_DESTROY => {
-                let was_hidden = self.model.is_hidden(id);
-                if self.model.remove(id) && was_hidden {
-                    sync_hidden(&self.model);
-                }
+                self.apply(|m| {
+                    m.remove(id);
+                    Vec::new()
+                });
+                self.rehide.remove(&id);
             }
             EVENT_SYSTEM_FOREGROUND => {
                 self.on_window_seen(h);
@@ -378,15 +459,28 @@ fn focus(h: Hwnd) {
     }
 }
 
-fn with_app(f: impl FnOnce(&mut App)) {
-    // try_borrow_mut: a nested message must not panic.
-    let _ = APP.try_with(|a| {
+/// Run `f` on the app. Returns false if the app state is in use (nested message).
+fn with_app(f: impl FnOnce(&mut App)) -> bool {
+    APP.try_with(|a| {
         if let Ok(mut a) = a.try_borrow_mut()
             && let Some(app) = a.as_mut()
         {
             f(app);
+            return true;
         }
-    });
+        false
+    })
+    .unwrap_or(false)
+}
+
+/// Post the work to the main window again, to run it after the current message.
+fn repost(msg: u32, wp: usize, lp: isize) {
+    let main = MAIN_HWND.load(Ordering::SeqCst);
+    if main != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(hw(main)), msg, WPARAM(wp), LPARAM(lp));
+        }
+    }
 }
 
 // ---- Callbacks ----
@@ -403,7 +497,9 @@ unsafe extern "system" fn win_event(
     if h.0.is_null() || object != OBJID_WINDOW.0 || child != 0 {
         return;
     }
-    with_app(|app| app.on_event(event, h));
+    if !with_app(|app| app.on_event(event, h)) {
+        repost(WM_APP_EVENT, event as usize, id_of(h));
+    }
 }
 
 unsafe extern "system" fn ctrl_handler(_ty: u32) -> BOOL {
@@ -417,11 +513,24 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     unsafe {
         match msg {
             WM_HOTKEY => {
-                with_app(|app| app.on_hotkey(wp.0 as i32));
+                if !with_app(|app| app.on_hotkey(wp.0 as i32)) {
+                    repost(WM_HOTKEY, wp.0, lp.0);
+                }
+                LRESULT(0)
+            }
+            WM_APP_EVENT => {
+                with_app(|app| app.on_event(wp.0 as u32, hw(lp.0)));
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_VERIFY => {
+                let _ = KillTimer(Some(hwnd), TIMER_VERIFY);
+                with_app(|app| app.verify_hidden());
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
-                with_app(|app| app.refresh_monitors());
+                if !with_app(|app| app.refresh_monitors()) {
+                    repost(WM_DISPLAYCHANGE, wp.0, lp.0);
+                }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_TRAY => {
@@ -535,7 +644,7 @@ pub fn run() -> windows::core::Result<()> {
         recover_from_file();
 
         let overlay = Overlay::new()?;
-        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay }));
+        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new() }));
         with_app(|app| app.refresh_monitors());
 
         register_hotkeys(hwnd);
@@ -544,7 +653,8 @@ pub fn run() -> windows::core::Result<()> {
         log::info!("started");
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        // GetMessageW returns 0 for WM_QUIT and -1 for an error. Stop in both cases.
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

@@ -51,9 +51,9 @@ The binary is `target\release\indi.exe`.
 
 ## Known limitations
 
-- A non-elevated indi cannot hide elevated windows. indi logs a warning.
+- A non-elevated indi cannot hide elevated windows. indi logs a warning. After 3 tries in 5 seconds, indi stops to hide that window and leaves it visible.
 - A hidden window leaves the taskbar. You can reach it only when you switch back.
-- Some apps show themselves again. indi hides them again, but a window can flicker.
+- Some apps show themselves again. indi hides them again (up to 3 tries in 5 seconds), but a window can flicker.
 - indi skips windows that are cloaked, for example on other native virtual desktops.
 - Windows on a removed monitor go to the monitor where Windows puts them, on the active workspace.
 - Workspace state is not saved. After a restart, all windows are on workspace 1.
