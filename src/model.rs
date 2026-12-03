@@ -103,6 +103,12 @@ impl Model {
         self.locate(hwnd).map(|(_, si, _)| si + 1)
     }
 
+    /// Most recent window of the active workspace of a monitor that is not hidden.
+    pub fn active_focus(&self, monitor: &str) -> Option<Hwnd> {
+        let m = &self.monitors[self.index(monitor)?];
+        m.spaces[m.active].iter().rev().copied().find(|w| !self.hidden.contains(w))
+    }
+
     pub fn is_tracked(&self, hwnd: Hwnd) -> bool {
         self.locate(hwnd).is_some()
     }
@@ -421,6 +427,22 @@ mod tests {
         m.switch("A", 3, &up);
         assert!(m.assign(2, "A").is_empty());
         assert_eq!(m.workspace_of(2), Some(2));
+    }
+
+    #[test]
+    fn active_focus_is_last_window_that_is_not_hidden() {
+        let mut m = two();
+        m.assign(1, "A");
+        m.assign(2, "A");
+        assert_eq!(m.active_focus("A"), Some(2));
+        m.switch("A", 2, &up);
+        assert_eq!(m.active_focus("A"), None);
+        m.switch("A", 1, &up);
+        m.unmark_hidden(2);
+        m.switch("A", 3, &|w| w == 1);
+        // Window 2 is not marked hidden but is on workspace 1: not active now.
+        assert_eq!(m.active_focus("A"), None);
+        assert_eq!(m.active_focus("missing"), None);
     }
 
     #[test]

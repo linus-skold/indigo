@@ -39,23 +39,55 @@ unsafe fn slot(p: *mut c_void, idx: usize) -> *const c_void {
     unsafe { *(*(p as *const *const *const c_void)).add(idx) }
 }
 
+/// Why a cloak call failed. `Connect` is a problem with the link to the shell.
+/// `Window` is a problem with one window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloakError {
+    Connect(String),
+    Window(String),
+}
+
+impl std::fmt::Display for CloakError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloakError::Connect(s) => write!(f, "connect: {s}"),
+            CloakError::Window(s) => write!(f, "window: {s}"),
+        }
+    }
+}
+
+/// The DWMWA_CLOAKED flag that the shell cloak sets (DWM_CLOAKED_SHELL).
+pub const CLOAKED_SHELL: u32 = 2;
+
+/// True if the shell cloak is still on the window.
+pub fn still_cloaked(h: HWND) -> bool {
+    cloaked_state(h) & CLOAKED_SHELL != 0
+}
+
+/// Run an uncloak call, then check the real state of the window. A call that
+/// reports success is not enough, and a failed call can still have worked.
+pub fn uncloak_and_verify(h: HWND, call: impl FnOnce() -> Result<(), CloakError>) -> (bool, Option<CloakError>) {
+    let err = call().err();
+    (!still_cloaked(h), err)
+}
+
 pub struct Backend {
     collection: IUnknown,
 }
 
 impl Backend {
     /// Connect to the shell. Call this on the thread that uses the backend (COM apartment).
-    pub fn new() -> Result<Backend, String> {
+    pub fn new() -> Result<Backend, CloakError> {
         unsafe {
             // S_FALSE or RPC_E_CHANGED_MODE only mean that COM is already set up on this thread.
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let shell: IUnknown = CoCreateInstance(&CLSID_IMMERSIVE_SHELL, None::<&IUnknown>, CLSCTX_LOCAL_SERVER)
-                .map_err(|e| format!("CoCreateInstance(ImmersiveShell): {e}"))?;
+                .map_err(|e| CloakError::Connect(format!("CoCreateInstance(ImmersiveShell): {e}")))?;
             let mut sp: *mut c_void = null_mut();
             shell
                 .query(&IID_SERVICE_PROVIDER, &mut sp)
                 .ok()
-                .map_err(|e| format!("QueryInterface(IServiceProvider): {e}"))?;
+                .map_err(|e| CloakError::Connect(format!("QueryInterface(IServiceProvider): {e}")))?;
             let sp = IUnknown::from_raw(sp);
             type QueryService = unsafe extern "system" fn(*mut c_void, *const GUID, *const GUID, *mut *mut c_void) -> i32;
             let query: QueryService = std::mem::transmute(slot(sp.as_raw(), SLOT_QUERY_SERVICE));
@@ -68,19 +100,19 @@ impl Backend {
                 }
                 last = format!("QueryService({iid:?}) = {hr:#x}");
             }
-            Err(last)
+            Err(CloakError::Connect(last))
         }
     }
 
     /// Cloak (true) or uncloak (false) a window.
-    pub fn set_cloak(&self, hwnd: HWND, cloak: bool) -> Result<(), String> {
+    pub fn set_cloak(&self, hwnd: HWND, cloak: bool) -> Result<(), CloakError> {
         unsafe {
             type GetView = unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> i32;
             let get: GetView = std::mem::transmute(slot(self.collection.as_raw(), SLOT_GET_VIEW_FOR_HWND));
             let mut raw: *mut c_void = null_mut();
             let hr = get(self.collection.as_raw(), hwnd, &mut raw);
             if hr < 0 || raw.is_null() {
-                return Err(format!("GetViewForHwnd = {hr:#x}"));
+                return Err(CloakError::Window(format!("GetViewForHwnd = {hr:#x}")));
             }
             let view = IUnknown::from_raw(raw);
             for iid in &VIEW_IIDS {
@@ -91,10 +123,10 @@ impl Backend {
                     let set: SetCloak = std::mem::transmute(slot(v.as_raw(), SLOT_SET_CLOAK));
                     let flags = if cloak { CLOAK_FLAGS_ON } else { CLOAK_FLAGS_OFF };
                     let hr = set(v.as_raw(), CLOAK_TYPE, flags);
-                    return if hr >= 0 { Ok(()) } else { Err(format!("SetCloak = {hr:#x}")) };
+                    return if hr >= 0 { Ok(()) } else { Err(CloakError::Window(format!("SetCloak = {hr:#x}"))) };
                 }
             }
-            Err("no IApplicationView IID matches".to_string())
+            Err(CloakError::Window("no IApplicationView IID matches".to_string()))
         }
     }
 }
@@ -185,6 +217,30 @@ pub fn selftest() -> (bool, String) {
                 let after = cloaked_state(hwnd);
                 say(format!("cloaked_after_uncloak={after}"));
                 ok &= after == 0;
+
+                // Uncloak with a fresh backend (the exit path does this).
+                let _ = b.set_cloak(hwnd, true);
+                match Backend::new() {
+                    Ok(fresh) => {
+                        let t = Instant::now();
+                        let (done, err) = uncloak_and_verify(hwnd, || fresh.set_cloak(hwnd, false));
+                        say(format!("fresh backend uncloak: verified={done} err={err:?} state read {:?} after the call", t.elapsed()));
+                        ok &= done;
+                    }
+                    Err(e) => {
+                        say(format!("FAIL: fresh backend: {e}"));
+                        ok = false;
+                    }
+                }
+
+                // A failed uncloak must report failure when the window stays cloaked.
+                let _ = b.set_cloak(hwnd, true);
+                let (done, err) = uncloak_and_verify(hwnd, || Err(CloakError::Connect("simulated".to_string())));
+                say(format!("simulated failed uncloak: verified={done} err={err:?} (expect false)"));
+                ok &= !done && err.is_some();
+                let (done, _) = uncloak_and_verify(hwnd, || b.set_cloak(hwnd, false));
+                say(format!("real uncloak after the failure: verified={done}"));
+                ok &= done;
             }
         }
         let _ = DestroyWindow(hwnd);

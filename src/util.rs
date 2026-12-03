@@ -88,9 +88,74 @@ pub fn load_hidden() -> Vec<HiddenEntry> {
         .unwrap_or_default()
 }
 
+/// Build the list for hidden.json. It holds the hidden windows and the pending ones
+/// (windows that stay cloaked and must be uncloaked). The first recorded PID is kept.
+pub fn merge_entries(
+    list: &[isize],
+    pending: &[isize],
+    old: &[HiddenEntry],
+    pid_of: impl Fn(isize) -> u32,
+    method_of: impl Fn(isize) -> Option<Method>,
+) -> Vec<HiddenEntry> {
+    let mut all = list.to_vec();
+    for p in pending {
+        if !all.contains(p) {
+            all.push(*p);
+        }
+    }
+    all.iter()
+        .map(|&h| {
+            let prev = old.iter().find(|e| e.hwnd == h);
+            let method = if pending.contains(&h) {
+                Method::Cloak
+            } else {
+                method_of(h).or(prev.map(|e| e.method)).unwrap_or(Method::Hide)
+            };
+            HiddenEntry { hwnd: h, pid: prev.map_or_else(|| pid_of(h), |e| e.pid), method }
+        })
+        .collect()
+}
+
+/// May a focus change on a hidden window switch the workspace? Only if the user
+/// caused it (recent input), no own switch ran just now, and the last automatic
+/// switch on that monitor is at least one second old.
+pub fn auto_switch_allowed(
+    user_input: bool,
+    since_switch: Option<std::time::Duration>,
+    since_auto: Option<std::time::Duration>,
+) -> bool {
+    use std::time::Duration;
+    user_input
+        && since_switch.is_none_or(|d| d >= Duration::from_millis(500))
+        && since_auto.is_none_or(|d| d >= Duration::from_secs(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn merge_keeps_pending_and_first_pid() {
+        let old = [HiddenEntry { hwnd: 1, pid: 10, method: Method::Cloak }];
+        let v = merge_entries(&[1, 2], &[3, 2], &old, |h| h as u32 + 100, |_| Some(Method::Hide));
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], HiddenEntry { hwnd: 1, pid: 10, method: Method::Hide });
+        // 2 is hidden and pending: it counts as cloak.
+        assert_eq!(v[1], HiddenEntry { hwnd: 2, pid: 102, method: Method::Cloak });
+        assert_eq!(v[2], HiddenEntry { hwnd: 3, pid: 103, method: Method::Cloak });
+    }
+
+    #[test]
+    fn auto_switch_needs_user_input_and_no_recent_switch() {
+        let ms = Duration::from_millis;
+        assert!(!auto_switch_allowed(false, None, None));
+        assert!(auto_switch_allowed(true, None, None));
+        assert!(!auto_switch_allowed(true, Some(ms(100)), None));
+        assert!(auto_switch_allowed(true, Some(ms(600)), None));
+        assert!(!auto_switch_allowed(true, None, Some(ms(900))));
+        assert!(auto_switch_allowed(true, None, Some(ms(1100))));
+    }
 
     #[test]
     fn old_file_without_method_means_hide() {
