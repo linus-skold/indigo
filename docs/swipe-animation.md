@@ -1,65 +1,89 @@
 # Design: smooth swipe animation (step 2)
 
-Status: design only. Nothing in this file is built.
+Status: built. This file describes what the code does (`src/anim/`). The code is new and the
+visual result was not yet reviewed by the user.
 
 ## Goal
 
-A workspace switch on one monitor slides the old content out and the new content in.
-The slide takes about 200 ms. The other monitors do not change.
-The instant cloak switch (step 1) stays the base. The animation is a cover on top of it.
+A workspace switch on one monitor slides the old content out and the new content in, like
+macOS Spaces. The other monitors do not change. The instant cloak switch (step 1) stays the
+base. The animation is a cover on top of it.
 
-## Approach
+## What the code does
 
-1. Create a full-monitor overlay window on the target monitor.
-   It is topmost, click-through, layered or composed with DirectComposition.
-   Set `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on it. The capture then never contains the overlay.
-2. Capture the old workspace with Windows.Graphics.Capture (monitor capture, `GraphicsCaptureItem` for the `HMONITOR`).
-   Keep the last frame as a texture. Better: keep a capture session running while the app is idle, so the latest frame is already in memory.
-3. Show the overlay with the old frame. It covers the monitor at once.
-4. Do the instant cloak switch under the overlay.
-5. Wait 1 to 3 frames. Capture the new workspace.
-   Use a frame whose time stamp is after the switch.
-6. Animate with DirectComposition. Slide the old texture out and the new texture in, about 200 ms, with an ease-out curve.
-   The direction comes from the hotkey (previous = right, next = left). For a number jump, compare the old and new number.
-7. Remove the overlay. Remove the textures.
+1. Warm-up. At start and after a display change, each monitor gets a worker thread that makes
+   a D3D11 device, a DXGI desktop duplication (the capture), and a hidden overlay window with a
+   flip-model swap chain. The overlay has `WDA_EXCLUDEFROMCAPTURE`, so the capture never sees it.
+2. Cover. On a switch, the main thread calls `Animator::begin`. The worker reads the newest desktop
+   picture (work area only), keeps it as the snapshot of the old workspace, copies the snapshot of
+   the target workspace (or a dark background) into the second layer, presents the first frame
+   with the old picture, shows the overlay and waits for `DwmFlush`. It then answers. The main
+   thread waits at most 150 ms. If there is no answer, it does the instant switch.
+3. Switch. Only after the answer, the main thread cloaks and uncloaks the real windows. It
+   shows the new windows first and hides the old ones after that. It then calls `switch_done`.
+4. Slide. The worker waits for `switch_done`. It presents the static first frame until a present
+   is fast again (it absorbs a compositor stall), and then starts the clock. The two layers move
+   with a critically damped spring (`src/anim/spring.rs`). A higher workspace number moves the
+   content left. Each frame is a few `CopySubresourceRegion` calls, with no shader. The frames come
+   from a vsync-paced `Present(1)` with a frame latency of 1.
+5. Live picture. 50 ms after `switch_done`, the worker reads the capture again. If there is a new
+   picture, it replaces the incoming layer under the moving content. This picture also becomes the
+   snapshot of the new workspace.
+6. End. When the spring has settled and the live picture is in, the overlay is hidden. A watchdog
+   hides it 1.5 s after the start in any case.
 
-## Concerns
+## Retarget
 
-| Topic | Notes and plan |
+A new `begin` during a slide does not make a new overlay. The worker draws the current composite
+into the old layer, and starts a new spring from progress 0. The speed in pixels per second is
+kept (`retarget_velocity`; a reverse changes the sign). No second animation is queued.
+
+## Snapshot cache
+
+`SnapCache` keeps 4 snapshots for each monitor, with the key (workspace, width, height). A new size
+never uses an old picture. The least recently used snapshot leaves first. A "move window" drops
+the snapshots of the two workspaces. A display change drops all.
+
+## Concerns and what the code does
+
+| Topic | Behavior |
 |---|---|
-| Latency | The capture of the new frame adds 1 to 3 frames (16 to 50 ms at 60 Hz). Start the animation only after the new frame arrives. Set a time limit of about 100 ms. |
-| Stale or blank frames | A slow app can show a blank or old frame after the cloak change. Compare the frame time stamp to the switch time. If the frame is old, wait one more frame. At the time limit, use the last frame and accept a small artifact. |
-| Input | Windows under the overlay must not get input during the animation. Make the overlay not click-through for the 200 ms, or ignore hotkeys until the end. Release input at once at the end. |
-| Hotkey during animation | Finish the running animation at once (jump to the end), then start the next switch. |
-| Multi-monitor | One overlay per animated monitor. A capture item per monitor. Other monitors are not touched. |
-| DPI | The process is per-monitor DPI aware v2. The overlay size is the monitor size in physical pixels. Textures use physical pixels. Mixed DPI needs no scale step. |
-| Protected content | DRM video can show black in a capture. The result is a black slide for that window. Accept, or skip the animation if a protected window is visible. |
-| HDR and color | Capture format `B8G8R8A8`. HDR monitors can change colors. Use the scRGB format only if a test shows a color shift. |
-| GPU load | A full-screen texture at 4K is about 32 MB. Create the textures on demand and free them after the animation. |
-| Failure | If any step fails (no capture support, device lost, time limit), do the instant switch with no animation. Log it once. The user must never wait or lose a window. |
-| Safety | The overlay must never hold a window. It is a separate top-level window. On exit or panic it is destroyed with the process. The cloak logic and `hidden.json` do not change. |
+| Latency | The cover takes about 1 frame (`DwmFlush`). The slide starts after the real switch. |
+| Stale pictures | The incoming layer is the last snapshot, or a dark background. The live picture replaces it. |
+| Slow apps | A window that repaints late appears after the live swap, under the overlay or after it. |
+| Input | The overlay is click-through. Input is not blocked. |
+| Hotkey in a slide | The slide retargets (see above). |
+| Multi-monitor and DPI | One worker for each monitor. All sizes are physical pixels (per-monitor DPI v2). Only the work area slides, so the taskbar stays. |
+| Mixed refresh rates | Each monitor has its own thread and its own vsync. The position comes from the clock. |
+| Protected content | It can be black in a snapshot. |
+| Failure | If a step fails or the answer is late, the instant switch runs and indi logs it once. |
+| Safety | `destroy_all` hides every overlay. It is called first in `restore_all_hidden` (tray Exit, `WM_ENDSESSION`, panic hook, fatal error, console handler). A display change resets all workers. A main thread timer (1.6 s) hides the overlays if a worker hangs. A panic of an animation thread only turns the animation off. The cloak logic and `hidden.json` did not change. |
+| Off switch | The environment variable `INDI_NO_ANIM`. |
 
-## Suggested module layout
+## Flash analysis (not verified on screen)
+
+The cause of the flash in the first cloak build was not observed by the agent. The likely causes:
+
+- The old windows were hidden before the new windows were shown. Each cloak call takes about
+  2.5 ms, so with many windows the desktop shows for some frames. The model now returns the shows
+  before the hides.
+- The "N / 9" box appeared and faded at the same time.
+- Windows that are uncloaked paint again, and the focus changes at the same time.
+
+With the animation, the overlay covers all of this. Without it (`INDI_NO_ANIM`), only the first
+change is fixed.
+
+## Module layout
 
 ```
-src/anim/mod.rs        public API: Animator::switch(monitor, direction, do_switch: FnOnce())
-src/anim/capture.rs    Windows.Graphics.Capture session for one monitor, latest-frame cache
-src/anim/overlay.rs    full-monitor window, display affinity, DirectComposition visual tree
-src/anim/slide.rs      easing and timeline (pure, unit-testable)
+src/anim/mod.rs        Animator (main thread side), worker thread, the slide state machine, visual self-test
+src/anim/gfx.rs        D3D11, desktop duplication, overlay window, swap chain, overlay registry
+src/anim/spring.rs     constants, spring, retarget, direction, layer clipping, frame statistics (pure)
+src/anim/snapcache.rs  snapshot cache (pure)
 ```
 
-`Animator::switch` calls `do_switch` (the model switch with cloaking) while the overlay shows the old frame.
-It returns at once. The animation runs from a timer on the main thread, so no new thread owns window state.
+## Not done
 
-## Suggested crates and features
-
-- `windows`: add the features `Graphics_Capture`, `Graphics_DirectX`, `Graphics_DirectX_Direct3D11`,
-  `Win32_Graphics_Direct3D11`, `Win32_Graphics_Direct3D`, `Win32_Graphics_Dxgi`, `Win32_Graphics_DirectComposition`,
-  `Win32_System_WinRT_Graphics_Capture`, `Win32_System_WinRT_Direct3D11`.
-- No other crate is needed. A crate such as `windows-capture` can replace `capture.rs`, but it adds a dependency.
-
-## Test plan (when built)
-
-- Unit tests for `slide.rs` (easing values, direction choice).
-- A manual test with one and two monitors, with mixed DPI, with a slow app, and with a video window.
-- A test of the failure path: force an error in each step and check that the switch is still instant and correct.
+- A trackpad gesture (an interactive swipe).
+- Dots or a number during the slide. The old box is off during a slide.
+- Snapshot refresh for workspaces that change when they are not visible.

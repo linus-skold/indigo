@@ -306,3 +306,16 @@ pub fn selftest() -> (bool, String) {
         (ok, out)
     }
 }
+
+/// Visual self-test of the slide animation (`--selftest-visual`). It shows overlays on the
+/// primary monitor for about 2 seconds in total. It never runs without this flag.
+pub fn selftest_visual() -> (bool, String) {
+    let mut out = String::new();
+    let mut say = |s: String| {
+        out.push_str(&s);
+        out.push('\n');
+    };
+    let ok = crate::anim::selftest(&mut say);
+    say(format!("selftest-visual {}", if ok { "PASS" } else { "FAIL" }));
+    (ok, out)
+}

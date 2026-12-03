@@ -33,6 +33,35 @@ indi emulates workspaces:
 - Risk: the cloak interface is undocumented. The vtable slots and the IIDs can change in a Windows update. indi was tested on Windows 11 build 26300 (IApplicationView `372E1D3B-38D3-42E4-A15B-8AB2B178F513`, IApplicationViewCollection `1841C6D7-4F9D-42C0-AF41-8747538F10E5`, SetCloak at vtable slot 12). If a Windows update breaks it, indi uses the fallback. Run `indi.exe --selftest` to check the cloak on a window that indi creates. It exits with code 0 if the test passes.
 - A cloaked window uses the same shell flag as a window on another native virtual desktop. If the shell uncloaks a window (for example when you switch the native desktop), indi sees EVENT_OBJECT_UNCLOAKED and cloaks the window again. This is not tested on a real desktop switch.
 
+## Slide animation
+
+A workspace switch slides the old and the new content across the work area of that monitor (the taskbar stays). A higher workspace number moves the content left. The other monitors do not change.
+
+How it works:
+
+1. indi keeps a desktop capture (DXGI desktop duplication) for each monitor. The overlay window is excluded from the capture (`WDA_EXCLUDEFROMCAPTURE`).
+2. On a switch, indi puts a topmost, click-through, non-activating overlay on the monitor. It shows the picture of the old workspace. Only after the overlay is on screen, indi cloaks and uncloaks the real windows underneath.
+3. The slide starts when the real switch is done. A critically damped spring moves the two pictures (about 350 ms). A thread for each monitor draws the frames with a vsync-paced `Present`, so a busy main thread does not make it stutter. Mixed refresh rates work because each monitor has its own thread.
+4. The incoming picture is the snapshot of that workspace from the last time that you left it. If there is none, it is a dark background. About 50 ms after the real switch, indi swaps in the live picture under the moving layer.
+5. A new switch on the same monitor during a slide starts from the current picture and keeps its speed. Other monitors animate on their own.
+6. The overlay is removed when the slide ends and the live picture is in place.
+
+The constants (curve, timing, limits) are in `src/anim/spring.rs`.
+
+Safety:
+
+- A watchdog removes the overlay at most 1.5 s after the start. The main thread has a second timer (1.6 s). Tray Exit, `WM_ENDSESSION`, a panic, a fatal error and a display change remove all overlays first.
+- If the capture or the GPU fails, indi logs it once and uses the instant cloak switch.
+- Set the environment variable `INDI_NO_ANIM` to turn the animation off. The old workspace number box appears then.
+- There is no number box during a slide.
+
+What appears on screen when the animation runs: a picture of your work area covers the monitor for about 0.4 to 0.6 s, and it slides sideways. The mouse is not blocked: clicks go to the windows under the overlay.
+
+Self-tests:
+
+- `indi.exe --selftest` shows no overlay and no animation. It tests the cloak on windows that indi creates.
+- `indi.exe --selftest-visual` tests the animation. It shows overlays on the primary monitor for about 2 s in total (a dark blue test color, one slide, and one frozen overlay for the watchdog). It prints the frame times. Run it only when you agree.
+
 ## Hotkeys
 
 | Hotkey | Action |
@@ -66,9 +95,18 @@ cargo test
 target\release\indi.exe --selftest
 ```
 
+`--selftest-visual` is a separate test that shows overlays for about 2 s.
+
 The binary is `target\release\indi.exe`.
 
 ## Known limitations
+
+- Animation: the incoming picture can be old for a moment (the snapshot of the last visit, or a dark background if there is none). The live picture replaces it after the switch.
+- Animation: the snapshot of a workspace is not refreshed when a window of a workspace that you do not see changes. The snapshots of the target and the source workspace of "move window" are dropped.
+- Animation: input is not blocked. Clicks and keys go to the windows under the overlay during the slide.
+- Animation: protected content (some video) can look black in a snapshot. Rotated monitors do not animate. The capture is lost on the secure desktop (UAC), and indi then uses the instant switch.
+- Animation: there is no trackpad gesture yet. The slide runs from a hotkey only.
+- Animation: the first stall of the compositor right after a switch can still delay the start of the slide. indi waits for the stall to end before the slide starts. This is not yet measured on all systems.
 
 - Some Intel graphics drivers use Ctrl+Alt+arrows for screen rotation. Then indi cannot register the prev/next hotkeys. indi logs this and continues.
 - A non-elevated indi cannot hide elevated windows. indi logs a warning. After 3 tries in 5 seconds, indi stops to hide that window and leaves it visible.

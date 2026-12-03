@@ -109,6 +109,14 @@ impl Model {
         m.spaces[m.active].iter().rev().copied().find(|w| !self.hidden.contains(w))
     }
 
+    /// Number of windows of one workspace.
+    pub fn window_count(&self, monitor: &str, ws: usize) -> usize {
+        match self.index(monitor) {
+            Some(i) if (1..=WORKSPACE_COUNT).contains(&ws) => self.monitors[i].spaces[ws - 1].len(),
+            _ => 0,
+        }
+    }
+
     pub fn is_tracked(&self, hwnd: Hwnd) -> bool {
         self.locate(hwnd).is_some()
     }
@@ -209,14 +217,15 @@ impl Model {
         let mut actions = Vec::new();
         let old = self.monitors[mi].active;
         self.monitors[mi].active = ws - 1;
-        for &w in &self.monitors[mi].spaces[old] {
-            if visible(w) && self.hidden.insert(w) {
-                actions.push(Action::Hide(w));
-            }
-        }
+        // Show the new windows first. The desktop never shows between the two steps.
         for &w in &self.monitors[mi].spaces[ws - 1] {
             if self.hidden.remove(&w) {
                 actions.push(Action::Show(w));
+            }
+        }
+        for &w in &self.monitors[mi].spaces[old] {
+            if visible(w) && self.hidden.insert(w) {
+                actions.push(Action::Hide(w));
             }
         }
         if let Some(&w) = self.monitors[mi].spaces[ws - 1].last() {
@@ -286,7 +295,7 @@ mod tests {
         m.move_window(2, 2, &up); // hidden on A
         assert_eq!(m.hidden_windows(), vec![2]);
         let acts = m.switch("A", 2, &up);
-        assert_eq!(acts, vec![Action::Hide(1), Action::Show(2), Action::Focus(2)]);
+        assert_eq!(acts, vec![Action::Show(2), Action::Hide(1), Action::Focus(2)]);
         assert_eq!(m.active("A"), Some(2));
         assert_eq!(m.active("B"), Some(1));
         assert!(!m.is_hidden(10));
