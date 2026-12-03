@@ -21,7 +21,7 @@ use windows::core::{BOOL, IUnknown, PCWSTR, w};
 
 use crate::anim::{self, Animator, Geo};
 use crate::hide::{self, Backend, CloakError};
-use crate::model::{Action, Hwnd, Model, WORKSPACE_COUNT};
+use crate::model::{Action, Hwnd, Model};
 use crate::overlay::Overlay;
 use crate::util::{self, HiddenEntry, Method};
 
@@ -30,10 +30,16 @@ const BASE_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_CONTROL.0
 // No MOD_WIN: the shell uses Win+arrow for window snapping and wins.
 const NAV_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
 const MOVE_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(BASE_MODS.0 | MOD_SHIFT.0);
+// Move the foreground window to the previous or next workspace (a new one at the end).
+const NAV_MOVE_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(NAV_MODS.0 | MOD_SHIFT.0);
 const ID_SWITCH: i32 = 100; // + workspace number
 const ID_MOVE: i32 = 200; // + workspace number
 const ID_PREV: i32 = 300;
 const ID_NEXT: i32 = 301;
+const ID_MOVE_PREV: i32 = 302;
+const ID_MOVE_NEXT: i32 = 303;
+/// Number keys 1..=9 are registered. A key beyond the number of workspaces does nothing.
+const NUMBER_KEYS: i32 = 9;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_APP_EVENT: u32 = WM_APP + 2;
@@ -98,6 +104,9 @@ static METHODS: Mutex<Vec<(Hwnd, Method)>> = Mutex::new(Vec::new());
 /// Windows that must be uncloaked but are not (the uncloak failed, or the window is on
 /// another native desktop). They stay in hidden.json and in the mirror. A timer retries them.
 static PENDING: Mutex<Vec<Hwnd>> = Mutex::new(Vec::new());
+/// Windows whose taskbar button indi removed (DeleteTab), or is about to remove. Every restore
+/// path must add the button again (AddTab).
+static TABS: Mutex<Vec<Hwnd>> = Mutex::new(Vec::new());
 /// False if the cloak backend does not work. Then all hides use SWP_HIDEWINDOW.
 static CLOAK_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Number of connection failures in a row (per-window failures do not count).
@@ -110,14 +119,16 @@ thread_local! {
     /// Exit paths do not use it. They make a new backend.
     static BACKEND: RefCell<Option<Backend>> = const { RefCell::new(None) };
     static VDM: RefCell<Option<IVirtualDesktopManager>> = const { RefCell::new(None) };
+    /// The taskbar list of the main thread.
+    static TASKBAR: RefCell<Option<ITaskbarList>> = const { RefCell::new(None) };
 }
 
 /// Where an uncloak call goes.
 enum Src<'a> {
     /// The backend of this thread.
     Shared,
-    /// A new backend that the caller made (None: it could not connect).
-    Fresh(Option<&'a Backend>),
+    /// New objects that the caller made (None: it could not connect).
+    Fresh(Option<&'a Backend>, Option<&'a ITaskbarList>),
 }
 
 fn lock_hidden() -> std::sync::MutexGuard<'static, Vec<HiddenEntry>> {
@@ -126,6 +137,55 @@ fn lock_hidden() -> std::sync::MutexGuard<'static, Vec<HiddenEntry>> {
 
 fn lock_methods() -> std::sync::MutexGuard<'static, Vec<(Hwnd, Method)>> {
     METHODS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_tabs() -> std::sync::MutexGuard<'static, Vec<Hwnd>> {
+    TABS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn has_tab(h: Hwnd) -> bool {
+    lock_tabs().contains(&h)
+}
+
+fn set_tab(h: Hwnd) {
+    let mut t = lock_tabs();
+    if !t.contains(&h) {
+        t.push(h);
+    }
+}
+
+/// Remove or add the taskbar button of a window with the taskbar list of this thread.
+/// The list is made on first use. After an error, it is made again once.
+fn tab_call(h: Hwnd, add: bool) -> bool {
+    let call = |l: &ITaskbarList| unsafe { if add { l.AddTab(hw(h)) } else { l.DeleteTab(hw(h)) } };
+    TASKBAR
+        .try_with(|t| {
+            let Ok(mut t) = t.try_borrow_mut() else { return false };
+            for attempt in 0..2 {
+                if t.is_none() {
+                    *t = hide::new_taskbar_list().ok();
+                }
+                match t.as_ref().map(call) {
+                    Some(Ok(())) => return true,
+                    _ => {
+                        if attempt == 0 {
+                            *t = None;
+                        }
+                    }
+                }
+            }
+            false
+        })
+        .unwrap_or(false)
+}
+
+/// The shell restarted: the taskbar forgot its buttons. Make a new list.
+fn reset_taskbar() {
+    let _ = TASKBAR.try_with(|t| {
+        if let Ok(mut t) = t.try_borrow_mut() {
+            *t = None;
+        }
+    });
 }
 
 fn lock_pending() -> std::sync::MutexGuard<'static, Vec<Hwnd>> {
@@ -222,9 +282,10 @@ fn on_current_desktop(h: Hwnd) -> bool {
 fn sync_hidden(list: &[Hwnd]) {
     let old = lock_hidden().clone();
     let pending = lock_pending().clone();
-    let entries = util::merge_entries(list, &pending, &old, |h| pid_of(hw(h)), method_of);
+    let entries = util::merge_entries(list, &pending, &old, |h| pid_of(hw(h)), method_of, has_tab);
     util::save_hidden(&entries);
     lock_methods().retain(|(h, _)| entries.iter().any(|e| e.hwnd == *h));
+    lock_tabs().retain(|h| entries.iter().any(|e| e.hwnd == *h));
     *lock_hidden() = entries;
 }
 
@@ -284,7 +345,7 @@ fn swp(h: Hwnd, visible: bool) {
 /// Undo a hide that used `method`. Returns true if the window is not cloaked after the call.
 /// A cloaked window is always uncloaked, also when `method` is Hide: a cloak call that
 /// reported a failure can still have cloaked the window.
-fn show_with(h: Hwnd, method: Method, src: Src) -> bool {
+fn show_with(h: Hwnd, method: Method, src: Src, tab: bool) -> bool {
     if !alive(h) {
         return true;
     }
@@ -293,8 +354,8 @@ fn show_with(h: Hwnd, method: Method, src: Src) -> bool {
         // The call goes to the shell, not to the app. A hung app does not block it.
         let (ok, err) = hide::uncloak_and_verify(w, || match src {
             Src::Shared => cloak_call(h, false),
-            Src::Fresh(Some(b)) => b.set_cloak(w, false),
-            Src::Fresh(None) => Err(CloakError::Connect("no backend".to_string())),
+            Src::Fresh(Some(b), _) => b.set_cloak(w, false),
+            Src::Fresh(None, _) => Err(CloakError::Connect("no backend".to_string())),
         });
         if !ok {
             log::error!("window {h:#x} is still cloaked: {}", err.map_or_else(|| "no error".to_string(), |e| e.to_string()));
@@ -309,11 +370,30 @@ fn show_with(h: Hwnd, method: Method, src: Src) -> bool {
         m.retain(|_, t| t.elapsed() < SHOW_GRACE);
         m.insert(h, Instant::now());
     });
-    !hide::still_cloaked(w)
+    // Give the taskbar button back. This is done on every path, also if the cloak failed:
+    // a window must not stay without a button.
+    let tab_ok = !tab
+        || match src {
+            Src::Shared => tab_call(h, true),
+            Src::Fresh(_, Some(l)) => unsafe { l.AddTab(w) }.is_ok(),
+            Src::Fresh(_, None) => false,
+        };
+    if !tab_ok {
+        log::error!("cannot add the taskbar button of window {h:#x}");
+    }
+    !hide::still_cloaked(w) && tab_ok
 }
 
 /// Hide a window with the method that is recorded for it. A failed cloak falls back to SWP.
+/// Hide a window, then remove its taskbar button.
 fn hide_window(h: Hwnd) {
+    hide_window_inner(h);
+    if alive(h) && has_tab(h) && !tab_call(h, false) {
+        log::warn!("cannot remove the taskbar button of window {h:#x}");
+    }
+}
+
+fn hide_window_inner(h: Hwnd) {
     if !alive(h) {
         return;
     }
@@ -353,7 +433,7 @@ fn show_window(h: Hwnd) {
         log::info!("window {h:#x} is on another native desktop: uncloak later");
         add_pending(h);
         arm_retry();
-    } else if show_with(h, method, Src::Shared) {
+    } else if show_with(h, method, Src::Shared, has_tab(h)) {
         remove_pending(h);
     } else {
         add_pending(h);
@@ -368,19 +448,23 @@ pub fn restore_all_hidden() {
     // First remove every animation overlay. A overlay must never cover the restored windows.
     anim::destroy_all();
     let list = std::mem::take(&mut *lock_hidden());
+    // New objects, never the ones of the main thread (it can be inside a COM call).
     let fresh = Backend::new().ok();
+    let tabs = hide::new_taskbar_list().ok();
     let mut failed: Vec<HiddenEntry> = Vec::new();
     for e in list.iter().filter(|e| same_window(e)) {
-        if !show_with(e.hwnd, e.method, Src::Fresh(fresh.as_ref())) {
+        if !show_with(e.hwnd, e.method, Src::Fresh(fresh.as_ref(), tabs.as_ref()), e.tab_removed) {
             failed.push(*e);
         }
     }
     if !failed.is_empty() {
-        // One more pass with another new connection.
+        // One more pass with other new objects.
         let again = Backend::new().ok();
-        failed.retain(|e| !show_with(e.hwnd, e.method, Src::Fresh(again.as_ref())));
+        let tabs2 = hide::new_taskbar_list().ok();
+        failed.retain(|e| !show_with(e.hwnd, e.method, Src::Fresh(again.as_ref(), tabs2.as_ref()), e.tab_removed));
     }
     lock_methods().clear();
+    lock_tabs().clear();
     lock_pending().clear();
     util::save_hidden(&failed);
     *lock_hidden() = failed;
@@ -390,11 +474,12 @@ pub fn restore_all_hidden() {
 /// stays in the file and becomes pending.
 fn recover_from_file() {
     let fresh = Backend::new().ok();
+    let tabs = hide::new_taskbar_list().ok();
     let mut failed: Vec<HiddenEntry> = Vec::new();
     for e in util::load_hidden() {
         if same_window(&e) {
-            log::info!("recover window {:#x} ({:?})", e.hwnd, e.method);
-            if !show_with(e.hwnd, e.method, Src::Fresh(fresh.as_ref())) {
+            log::info!("recover window {:#x} ({:?}, tab removed: {})", e.hwnd, e.method, e.tab_removed);
+            if !show_with(e.hwnd, e.method, Src::Fresh(fresh.as_ref(), tabs.as_ref()), e.tab_removed) {
                 failed.push(e);
             }
         }
@@ -547,6 +632,12 @@ impl App {
     fn apply(&mut self, f: impl FnOnce(&mut Model) -> Vec<Action>) {
         let before = self.model.hidden_windows();
         let actions = f(&mut self.model);
+        // Removed workspaces: forget their snapshots.
+        if let Some(an) = self.anim.as_mut() {
+            for (mon, ws) in self.model.take_removed() {
+                an.invalidate(&mon, Some(ws));
+            }
+        }
         let after = self.model.hidden_windows();
         if actions.is_empty() {
             if before != after {
@@ -556,10 +647,12 @@ impl App {
         }
         // Record the method before the first save, so the file says how to undo each hide.
         for a in &actions {
-            if let Action::Hide(h) = a
-                && method_of(*h).is_none()
-            {
-                set_method(*h, preferred_method());
+            if let Action::Hide(h) = a {
+                if method_of(*h).is_none() {
+                    set_method(*h, preferred_method());
+                }
+                // The list says that the taskbar button may be gone, before it is removed.
+                set_tab(*h);
             }
         }
         let mut both = before;
@@ -630,7 +723,7 @@ impl App {
             if !alive(h) || entry.is_none_or(|e| !same_window(e)) || self.model.is_hidden(h) {
                 // Dead, a reused HWND, or hidden again by the model: not pending any more.
                 remove_pending(h);
-            } else if on_current_desktop(h) && show_with(h, Method::Cloak, Src::Shared) {
+            } else if on_current_desktop(h) && show_with(h, Method::Cloak, Src::Shared, entry.is_some_and(|e| e.tab_removed)) {
                 log::info!("window {h:#x} uncloaked on retry");
                 remove_pending(h);
             }
@@ -638,6 +731,15 @@ impl App {
         sync_hidden(&self.model.hidden_windows());
         if !lock_pending().is_empty() {
             arm_retry();
+        }
+    }
+
+    /// After a restart of the shell: remove the taskbar buttons of the hidden windows again.
+    fn delete_tabs_again(&mut self) {
+        for h in self.model.hidden_windows() {
+            if alive(h) && has_tab(h) && !tab_call(h, false) {
+                log::warn!("cannot remove the taskbar button of window {h:#x}");
+            }
         }
     }
 
@@ -694,7 +796,7 @@ impl App {
 
     /// Monitor and workspace of a tracked window.
     fn window_loc(&self, id: Hwnd) -> Option<(String, usize)> {
-        Some((self.model.monitor_of(id)?.to_string(), self.model.workspace_of(id)?))
+        Some((self.model.monitor_of(id)?.to_string(), self.model.workspace_id_of(id)?))
     }
 
     /// A window opened, closed or moved to another place: the snapshots of the old and the new
@@ -751,19 +853,45 @@ impl App {
         }
     }
 
+    /// Show the number box when there is no slide.
+    fn show_indicator(&mut self, monitor: &str) {
+        if let (Some(n), Some((hm, area))) = (self.model.active(monitor), find_monitor(monitor)) {
+            self.overlay.show(hm, area, n, self.model.workspace_count(monitor));
+        }
+    }
+
+    /// Keep the focus right after a switch: a cloaked window can keep the keyboard focus.
+    fn fix_focus_after_switch(&mut self, focused: bool) {
+        self.last_switch = Some(Instant::now());
+        if !focused {
+            let fg = unsafe { GetForegroundWindow() };
+            if self.model.is_hidden(id_of(fg)) {
+                unsafe {
+                    let _ = SetForegroundWindow(GetShellWindow());
+                }
+            }
+        }
+    }
+
     fn switch(&mut self, monitor: &str, ws: usize) {
         for h in self.model.prune(alive) {
             log::info!("window {h:#x} died");
         }
         let before = self.model.active(monitor);
+        let count = self.model.workspace_count(monitor);
         // Slide animation: the overlay must cover the screen BEFORE any window changes.
         let mut animating = false;
-        if let (Some(an), Some(from), Some(geo)) = (self.anim.as_mut(), before, monitor_geo(monitor))
-            && from != ws
-            && (1..=WORKSPACE_COUNT).contains(&ws)
+        if let (Some(an), Some(from), Some(geo), Some(from_id), Some(to_id)) = (
+            self.anim.as_mut(),
+            before,
+            monitor_geo(monitor),
+            self.model.active_id(monitor),
+            self.model.workspace_id(monitor, ws),
+        ) && from != ws
+            && (1..=count).contains(&ws)
             && self.model.window_count(monitor, from) + self.model.window_count(monitor, ws) > 0
         {
-            animating = an.begin(monitor, geo, from, ws);
+            animating = an.begin(monitor, geo, from_id, to_id, anim::spring::direction(from, ws));
             // Also when begin gave up: a late worker can still show the overlay.
             arm_anim_backstop();
         }
@@ -773,52 +901,83 @@ impl App {
             focused = acts.iter().any(|a| matches!(a, Action::Focus(_)));
             acts
         });
-        if self.model.active(monitor) != before {
-            self.last_switch = Some(Instant::now());
-            // A cloaked window can keep the keyboard focus. Move the focus to the desktop.
-            if !focused {
-                let fg = unsafe { GetForegroundWindow() };
-                if self.model.is_hidden(id_of(fg)) {
-                    unsafe {
-                        let _ = SetForegroundWindow(GetShellWindow());
-                    }
-                }
-            }
+        let changed = animating || before != self.model.active(monitor);
+        if changed {
+            self.fix_focus_after_switch(focused);
         }
         if animating {
             // The windows are in place. The slide can start. The overlay hides the repaint.
             if let Some(an) = self.anim.as_mut() {
                 an.switch_done(monitor);
             }
-        } else if self.model.active(monitor) != before
-            && let Some((hm, area)) = find_monitor(monitor)
-        {
-            self.overlay.show(hm, area, ws);
-        }
-    }
-    fn on_hotkey(&mut self, id: i32) {
-        let Some(mon) = self.current_monitor() else { return };
-        let active = self.model.active(&mon).unwrap_or(1);
-        let n = WORKSPACE_COUNT as i32;
-        match id {
-            i if (ID_SWITCH + 1..=ID_SWITCH + n).contains(&i) => self.switch(&mon, (i - ID_SWITCH) as usize),
-            i if (ID_MOVE + 1..=ID_MOVE + n).contains(&i) => {
-                let fg = unsafe { GetForegroundWindow() };
-                let target = (i - ID_MOVE) as usize;
-                let from = self.model.workspace_of(id_of(fg));
-                self.apply(|m| m.move_window(id_of(fg), target, &is_visible));
-                // The snapshots of the two workspaces are not right any more.
-                if let Some(an) = self.anim.as_mut() {
-                    an.invalidate(&mon, Some(target));
-                    an.invalidate(&mon, from);
-                }
-            }
-            ID_PREV => self.switch(&mon, (active + WORKSPACE_COUNT - 2) % WORKSPACE_COUNT + 1),
-            ID_NEXT => self.switch(&mon, active % WORKSPACE_COUNT + 1),
-            _ => {}
+        } else if changed {
+            self.show_indicator(monitor);
         }
     }
 
+    /// Move the foreground window to the previous or next workspace of its monitor. A new
+    /// workspace is made at the end. The view follows the window, with a slide.
+    fn move_to_neighbor(&mut self, delta: i32) {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            return;
+        }
+        self.on_window_seen(fg);
+        let id = id_of(fg);
+        let Some(plan) = self.model.neighbor_plan(id, delta) else { return };
+        let before = self.window_loc(id);
+        let mut animating = false;
+        if let (Some(an), Some(geo)) = (self.anim.as_mut(), monitor_geo(&plan.monitor)) {
+            animating = an.begin(&plan.monitor, geo, plan.from, plan.to, plan.dir);
+            arm_anim_backstop();
+        }
+        let mut focused = false;
+        self.apply(|m| {
+            let acts = m.move_to_neighbor(id, delta, &is_visible);
+            focused = acts.iter().any(|a| matches!(a, Action::Focus(_)));
+            acts
+        });
+        self.fix_focus_after_switch(focused);
+        // The windows of the two workspaces changed, so their snapshots are not right.
+        self.invalidate_changed(before, self.window_loc(id));
+        if let Some(an) = self.anim.as_mut() {
+            if let Some(to) = self.model.workspace_id_of(id) {
+                an.invalidate(&plan.monitor, Some(to));
+            }
+            if animating {
+                an.switch_done(&plan.monitor);
+            }
+        }
+        if !animating {
+            self.show_indicator(&plan.monitor);
+        }
+    }
+
+    fn on_hotkey(&mut self, id: i32) {
+        // The move to a neighbor uses the foreground window and its own monitor.
+        if id == ID_MOVE_PREV || id == ID_MOVE_NEXT {
+            self.move_to_neighbor(if id == ID_MOVE_PREV { -1 } else { 1 });
+            return;
+        }
+        let Some(mon) = self.current_monitor() else { return };
+        let active = self.model.active(&mon).unwrap_or(1);
+        let count = self.model.workspace_count(&mon);
+        match id {
+            i if (ID_SWITCH + 1..=ID_SWITCH + NUMBER_KEYS).contains(&i) => self.switch(&mon, (i - ID_SWITCH) as usize),
+            i if (ID_MOVE + 1..=ID_MOVE + NUMBER_KEYS).contains(&i) => {
+                let fg = unsafe { GetForegroundWindow() };
+                let target = (i - ID_MOVE) as usize;
+                let before = self.window_loc(id_of(fg));
+                self.apply(|m| m.move_window(id_of(fg), target, &is_visible));
+                // The snapshots of the two workspaces are not right any more.
+                self.invalidate_changed(before, self.window_loc(id_of(fg)));
+            }
+            // No wrap: at the first or the last workspace nothing happens (no bounce).
+            ID_PREV if active > 1 => self.switch(&mon, active - 1),
+            ID_NEXT if active < count => self.switch(&mon, active + 1),
+            _ => {}
+        }
+    }
     /// A window that we hid became the foreground window. If the user did this (taskbar
     /// click, Alt+Tab), switch to its workspace. If an app did this, keep the window hidden
     /// and move the focus to a visible window. The focus must never stay on an invisible window.
@@ -1005,6 +1164,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 add_tray(hwnd);
                 // The shell restarted: make a new connection and retry the pending uncloaks.
                 reset_backend();
+                // The taskbar forgot its buttons: remove them again for the windows that are hidden.
+                reset_taskbar();
+                with_app(|app| app.delete_tabs_again());
                 arm_retry();
                 LRESULT(0)
             }
@@ -1046,7 +1208,7 @@ fn show_menu(hwnd: HWND) {
     with_app(|app| {
         for m in app.model.monitor_ids() {
             let n = app.model.active(&m).unwrap_or(1);
-            lines.push(format!("{}: workspace {n} / {WORKSPACE_COUNT}", m.trim_start_matches(r"\\.\")));
+            lines.push(format!("{}: workspace {n} / {}", m.trim_start_matches(r"\\.\"), app.model.workspace_count(&m)));
         }
     });
     unsafe {
@@ -1144,11 +1306,13 @@ fn register_hotkeys(hwnd: HWND) {
             log::error!("cannot register hotkey {name}: {e}");
         }
     };
-    for n in 1..=WORKSPACE_COUNT as u32 {
+    for n in 1..=NUMBER_KEYS as u32 {
         let vk = 0x30 + n; // '1'..'9'
         reg(ID_SWITCH + n as i32, BASE_MODS, vk, &format!("switch {n}"));
         reg(ID_MOVE + n as i32, MOVE_MODS, vk, &format!("move {n}"));
     }
+    reg(ID_MOVE_PREV, NAV_MOVE_MODS, VK_LEFT.0 as u32, "move to previous");
+    reg(ID_MOVE_NEXT, NAV_MOVE_MODS, VK_RIGHT.0 as u32, "move to next");
     reg(ID_PREV, NAV_MODS, VK_LEFT.0 as u32, "previous");
     reg(ID_NEXT, NAV_MODS, VK_RIGHT.0 as u32, "next");
 }
@@ -1193,5 +1357,3 @@ pub fn install_console_handler() {
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
     }
 }
-
-

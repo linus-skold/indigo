@@ -1,12 +1,19 @@
 //! Pure workspace model. It makes no Win32 calls.
 //!
-//! Workspace numbers are 1-based in the API. Each monitor has its own active workspace.
+//! Each monitor has its own ordered list of workspaces. A monitor starts with one workspace.
+//! Workspaces are made and removed on demand. Only the active workspace can be empty: an empty
+//! workspace that is not active is removed at once, and the numbers close the gap.
+//!
+//! Workspace numbers are 1-based in the API and follow the order of the list. They change when a
+//! workspace is added in front or removed. A workspace also has a stable id that never changes,
+//! for caches (the snapshots of the animation).
 //! Each workspace keeps its windows in order of use. The last window is the most recent.
 
 use std::collections::HashSet;
 
 pub type Hwnd = isize;
-pub const WORKSPACE_COUNT: usize = 9;
+/// Stable id of a workspace. It is never used again.
+pub type WsId = usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -15,21 +22,29 @@ pub enum Action {
     Focus(Hwnd),
 }
 
+struct Workspace {
+    id: WsId,
+    windows: Vec<Hwnd>,
+}
+
 struct Monitor {
     id: String,
     /// 0-based index of the active workspace.
     active: usize,
-    spaces: Vec<Vec<Hwnd>>,
+    spaces: Vec<Workspace>,
 }
 
-impl Monitor {
-    fn new(id: &str) -> Self {
-        Monitor {
-            id: id.to_string(),
-            active: 0,
-            spaces: vec![Vec::new(); WORKSPACE_COUNT],
-        }
-    }
+/// What a "move to the next workspace" will do. The caller starts the animation with it
+/// before it calls `move_to_neighbor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborPlan {
+    pub monitor: String,
+    /// Workspace that is active now.
+    pub from: WsId,
+    /// Workspace that will be active (it can be a new one).
+    pub to: WsId,
+    /// +1: the new view is to the right (higher number), -1: to the left.
+    pub dir: i32,
 }
 
 #[derive(Default)]
@@ -37,6 +52,10 @@ pub struct Model {
     monitors: Vec<Monitor>,
     /// Windows that the app hid.
     hidden: HashSet<Hwnd>,
+    /// The last workspace id that was used.
+    last_id: WsId,
+    /// Workspaces that were removed and not yet reported (monitor, id).
+    removed: Vec<(String, WsId)>,
 }
 
 impl Model {
@@ -44,10 +63,15 @@ impl Model {
         Self::default()
     }
 
+    fn new_workspace(&mut self) -> Workspace {
+        self.last_id += 1;
+        Workspace { id: self.last_id, windows: Vec::new() }
+    }
+
     fn locate(&self, hwnd: Hwnd) -> Option<(usize, usize, usize)> {
         for (mi, m) in self.monitors.iter().enumerate() {
             for (si, s) in m.spaces.iter().enumerate() {
-                if let Some(wi) = s.iter().position(|&w| w == hwnd) {
+                if let Some(wi) = s.windows.iter().position(|&w| w == hwnd) {
                     return Some((mi, si, wi));
                 }
             }
@@ -59,6 +83,24 @@ impl Model {
         self.monitors.iter().position(|m| m.id == id)
     }
 
+    /// Remove the workspaces that are empty and not active. The last workspace and the active
+    /// one stay. The active index follows the gap.
+    fn compact(&mut self, mi: usize) {
+        let mut i = 0;
+        while self.monitors[mi].spaces.len() > 1 && i < self.monitors[mi].spaces.len() {
+            let m = &mut self.monitors[mi];
+            if i != m.active && m.spaces[i].windows.is_empty() {
+                let ws = m.spaces.remove(i);
+                if i < m.active {
+                    m.active -= 1;
+                }
+                self.removed.push((m.id.clone(), ws.id));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// Replace the monitor list. Hidden windows of a removed monitor are shown
     /// and dropped from the model. The caller must scan for them again.
     pub fn set_monitors(&mut self, ids: &[String]) -> Vec<Action> {
@@ -68,7 +110,7 @@ impl Model {
         for slot in kept.iter_mut() {
             if slot.as_ref().is_some_and(|m| !ids.contains(&m.id)) {
                 let m = slot.take().expect("slot is set");
-                for w in m.spaces.iter().flatten() {
+                for w in m.spaces.iter().flat_map(|s| s.windows.iter()) {
                     if self.hidden.remove(w) {
                         actions.push(Action::Show(*w));
                     }
@@ -80,7 +122,11 @@ impl Model {
                 .iter_mut()
                 .find(|s| s.as_ref().is_some_and(|m| &m.id == id))
                 .and_then(Option::take);
-            self.monitors.push(found.unwrap_or_else(|| Monitor::new(id)));
+            let m = match found {
+                Some(m) => m,
+                None => Monitor { id: id.clone(), active: 0, spaces: vec![self.new_workspace()] },
+            };
+            self.monitors.push(m);
         }
         actions
     }
@@ -89,9 +135,36 @@ impl Model {
         self.monitors.iter().map(|m| m.id.clone()).collect()
     }
 
+    /// Number of workspaces of a monitor.
+    pub fn workspace_count(&self, monitor: &str) -> usize {
+        self.index(monitor).map_or(0, |i| self.monitors[i].spaces.len())
+    }
+
     /// Active workspace number (1-based) of a monitor.
     pub fn active(&self, monitor: &str) -> Option<usize> {
         self.index(monitor).map(|i| self.monitors[i].active + 1)
+    }
+
+    /// Id of the active workspace.
+    pub fn active_id(&self, monitor: &str) -> Option<WsId> {
+        let m = &self.monitors[self.index(monitor)?];
+        Some(m.spaces[m.active].id)
+    }
+
+    /// Id of workspace number `ws` (1-based).
+    pub fn workspace_id(&self, monitor: &str, ws: usize) -> Option<WsId> {
+        let m = &self.monitors[self.index(monitor)?];
+        m.spaces.get(ws.checked_sub(1)?).map(|s| s.id)
+    }
+
+    /// The id that the next new workspace gets.
+    pub fn next_workspace_id(&self) -> WsId {
+        self.last_id + 1
+    }
+
+    /// Workspaces that were removed since the last call, as (monitor, id).
+    pub fn take_removed(&mut self) -> Vec<(String, WsId)> {
+        std::mem::take(&mut self.removed)
     }
 
     pub fn monitor_of(&self, hwnd: Hwnd) -> Option<&str> {
@@ -103,16 +176,21 @@ impl Model {
         self.locate(hwnd).map(|(_, si, _)| si + 1)
     }
 
+    /// Id of the workspace that holds the window.
+    pub fn workspace_id_of(&self, hwnd: Hwnd) -> Option<WsId> {
+        self.locate(hwnd).map(|(mi, si, _)| self.monitors[mi].spaces[si].id)
+    }
+
     /// Most recent window of the active workspace of a monitor that is not hidden.
     pub fn active_focus(&self, monitor: &str) -> Option<Hwnd> {
         let m = &self.monitors[self.index(monitor)?];
-        m.spaces[m.active].iter().rev().copied().find(|w| !self.hidden.contains(w))
+        m.spaces[m.active].windows.iter().rev().copied().find(|w| !self.hidden.contains(w))
     }
 
     /// Number of windows of one workspace.
     pub fn window_count(&self, monitor: &str, ws: usize) -> usize {
-        match self.index(monitor) {
-            Some(i) if (1..=WORKSPACE_COUNT).contains(&ws) => self.monitors[i].spaces[ws - 1].len(),
+        match (self.index(monitor), ws.checked_sub(1)) {
+            (Some(i), Some(s)) => self.monitors[i].spaces.get(s).map_or(0, |w| w.windows.len()),
             _ => 0,
         }
     }
@@ -134,7 +212,7 @@ impl Model {
     pub fn tracked_windows(&self) -> Vec<Hwnd> {
         self.monitors
             .iter()
-            .flat_map(|m| m.spaces.iter().flatten().copied())
+            .flat_map(|m| m.spaces.iter().flat_map(|s| s.windows.iter().copied()))
             .collect()
     }
 
@@ -145,6 +223,7 @@ impl Model {
         let Some(target) = self.index(monitor) else {
             return Vec::new();
         };
+        let mut old_monitor = None;
         match self.locate(hwnd) {
             // Same monitor: stay, except a visible window on an inactive workspace.
             // That window is not hidden, so it must belong to the active workspace.
@@ -152,12 +231,16 @@ impl Model {
                 return Vec::new();
             }
             Some((mi, si, wi)) => {
-                self.monitors[mi].spaces[si].remove(wi);
+                self.monitors[mi].spaces[si].windows.remove(wi);
+                old_monitor = Some(mi);
             }
             None => {}
         }
         let active = self.monitors[target].active;
-        self.monitors[target].spaces[active].push(hwnd);
+        self.monitors[target].spaces[active].windows.push(hwnd);
+        if let Some(mi) = old_monitor {
+            self.compact(mi);
+        }
         if self.hidden.remove(&hwnd) {
             vec![Action::Show(hwnd)]
         } else {
@@ -170,7 +253,8 @@ impl Model {
         self.hidden.remove(&hwnd);
         match self.locate(hwnd) {
             Some((mi, si, wi)) => {
-                self.monitors[mi].spaces[si].remove(wi);
+                self.monitors[mi].spaces[si].windows.remove(wi);
+                self.compact(mi);
                 true
             }
             None => false,
@@ -193,7 +277,7 @@ impl Model {
     /// Mark a window as the most recently used on its workspace.
     pub fn touch(&mut self, hwnd: Hwnd) {
         if let Some((mi, si, wi)) = self.locate(hwnd) {
-            let s = &mut self.monitors[mi].spaces[si];
+            let s = &mut self.monitors[mi].spaces[si].windows;
             let w = s.remove(wi);
             s.push(w);
         }
@@ -204,49 +288,58 @@ impl Model {
         self.hidden.remove(&hwnd)
     }
 
-    /// Switch the active workspace of one monitor.
+    /// Make workspace index `new` active on monitor `mi`: show its windows, hide the old ones,
+    /// focus the most recent window. Then remove the old workspace if it is empty.
+    fn activate(&mut self, mi: usize, new: usize, visible: &dyn Fn(Hwnd) -> bool) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let old = self.monitors[mi].active;
+        self.monitors[mi].active = new;
+        // Show the new windows first. The desktop never shows between the two steps.
+        for &w in &self.monitors[mi].spaces[new].windows {
+            if self.hidden.remove(&w) {
+                actions.push(Action::Show(w));
+            }
+        }
+        if old != new {
+            for &w in &self.monitors[mi].spaces[old].windows {
+                if visible(w) && self.hidden.insert(w) {
+                    actions.push(Action::Hide(w));
+                }
+            }
+        }
+        if let Some(&w) = self.monitors[mi].spaces[new].windows.last() {
+            actions.push(Action::Focus(w));
+        }
+        self.compact(mi);
+        actions
+    }
+
+    /// Switch the active workspace of one monitor. A number beyond the count does nothing.
+    /// If the old workspace is empty, it is removed.
     /// `visible` tells if a window is visible now. The model hides only visible windows.
     /// A window that is not visible (for example a tray app) is never marked hidden. Other monitors do not change.
     pub fn switch(&mut self, monitor: &str, ws: usize, visible: &dyn Fn(Hwnd) -> bool) -> Vec<Action> {
         let Some(mi) = self.index(monitor) else {
             return Vec::new();
         };
-        if !(1..=WORKSPACE_COUNT).contains(&ws) || self.monitors[mi].active == ws - 1 {
+        if !(1..=self.monitors[mi].spaces.len()).contains(&ws) || self.monitors[mi].active == ws - 1 {
             return Vec::new();
         }
-        let mut actions = Vec::new();
-        let old = self.monitors[mi].active;
-        self.monitors[mi].active = ws - 1;
-        // Show the new windows first. The desktop never shows between the two steps.
-        for &w in &self.monitors[mi].spaces[ws - 1] {
-            if self.hidden.remove(&w) {
-                actions.push(Action::Show(w));
-            }
-        }
-        for &w in &self.monitors[mi].spaces[old] {
-            if visible(w) && self.hidden.insert(w) {
-                actions.push(Action::Hide(w));
-            }
-        }
-        if let Some(&w) = self.monitors[mi].spaces[ws - 1].last() {
-            actions.push(Action::Focus(w));
-        }
-        actions
+        self.activate(mi, ws - 1, visible)
     }
 
-    /// Move a window to workspace `ws` on its own monitor.
+    /// Move a window to workspace number `ws` on its own monitor. The view does not change.
+    /// A number beyond the count does nothing. A workspace that becomes empty is removed
+    /// (unless it is the active one).
     pub fn move_window(&mut self, hwnd: Hwnd, ws: usize, visible: &dyn Fn(Hwnd) -> bool) -> Vec<Action> {
-        if !(1..=WORKSPACE_COUNT).contains(&ws) {
-            return Vec::new();
-        }
         let Some((mi, si, wi)) = self.locate(hwnd) else {
             return Vec::new();
         };
-        if si == ws - 1 {
+        if !(1..=self.monitors[mi].spaces.len()).contains(&ws) || si == ws - 1 {
             return Vec::new();
         }
-        self.monitors[mi].spaces[si].remove(wi);
-        self.monitors[mi].spaces[ws - 1].push(hwnd);
+        self.monitors[mi].spaces[si].windows.remove(wi);
+        self.monitors[mi].spaces[ws - 1].windows.push(hwnd);
         let mut actions = Vec::new();
         if self.monitors[mi].active == ws - 1 {
             if self.hidden.remove(&hwnd) {
@@ -256,11 +349,78 @@ impl Model {
             if visible(hwnd) && self.hidden.insert(hwnd) {
                 actions.push(Action::Hide(hwnd));
             }
-            if let Some(&w) = self.monitors[mi].spaces[self.monitors[mi].active].last() {
+            if let Some(&w) = self.monitors[mi].spaces[self.monitors[mi].active].windows.last() {
                 actions.push(Action::Focus(w));
             }
         }
+        self.compact(mi);
         actions
+    }
+
+    /// What `move_to_neighbor` will do for this window, or None if the model does not know it.
+    pub fn neighbor_plan(&self, hwnd: Hwnd, delta: i32) -> Option<NeighborPlan> {
+        let (mi, si, _) = self.locate(hwnd)?;
+        let m = &self.monitors[mi];
+        let target = si as i64 + i64::from(delta.signum());
+        let to = if target < 0 || target >= m.spaces.len() as i64 {
+            self.next_workspace_id()
+        } else {
+            m.spaces[target as usize].id
+        };
+        // The index of a new first workspace is -1 here, so compare with the active index.
+        let dir = (target - m.active as i64).signum() as i32;
+        Some(NeighborPlan { monitor: m.id.clone(), from: m.spaces[m.active].id, to, dir })
+    }
+
+    /// Move a window to the previous (`delta` < 0) or next (`delta` > 0) workspace of its monitor.
+    /// If there is none, a new one is made at that end (a new first one moves the numbers up).
+    /// The view follows the window. The old workspace is removed if it is empty.
+    pub fn move_to_neighbor(&mut self, hwnd: Hwnd, delta: i32, visible: &dyn Fn(Hwnd) -> bool) -> Vec<Action> {
+        let Some((mi, mut si, wi)) = self.locate(hwnd) else {
+            return Vec::new();
+        };
+        if delta == 0 {
+            return Vec::new();
+        }
+        let target = if delta < 0 {
+            if si == 0 {
+                let ws = self.new_workspace();
+                self.monitors[mi].spaces.insert(0, ws);
+                self.monitors[mi].active += 1;
+                si += 1;
+            }
+            si - 1
+        } else {
+            if si + 1 == self.monitors[mi].spaces.len() {
+                let ws = self.new_workspace();
+                self.monitors[mi].spaces.push(ws);
+            }
+            si + 1
+        };
+        self.monitors[mi].spaces[si].windows.remove(wi);
+        self.monitors[mi].spaces[target].windows.push(hwnd);
+        self.activate(mi, target, visible)
+    }
+
+    #[cfg(test)]
+    /// Set the windows of the workspaces of a monitor (test helper). No compaction.
+    pub fn set_layout(&mut self, monitor: &str, layout: &[&[Hwnd]], active: usize) {
+        let mi = self.index(monitor).expect("monitor");
+        let spaces: Vec<Workspace> = layout
+            .iter()
+            .map(|w| {
+                let mut ws = self.new_workspace();
+                ws.windows = w.to_vec();
+                ws
+            })
+            .collect();
+        self.monitors[mi].spaces = spaces;
+        self.monitors[mi].active = active;
+    }
+
+    #[cfg(test)]
+    pub fn mark_hidden(&mut self, hwnd: Hwnd) {
+        self.hidden.insert(hwnd);
     }
 
     #[cfg(test)]
@@ -286,14 +446,34 @@ mod tests {
         m
     }
 
+    /// Monitor A with the given workspaces (the windows of the others are hidden), active 0.
+    fn layout_a(layout: &[&[Hwnd]]) -> Model {
+        let mut m = two();
+        m.set_layout("A", layout, 0);
+        for ws in layout.iter().skip(1) {
+            for &w in *ws {
+                m.mark_hidden(w);
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn start_with_one_workspace_per_monitor() {
+        let mut m = two();
+        assert_eq!(m.workspace_count("A"), 1);
+        assert_eq!(m.workspace_count("B"), 1);
+        assert_eq!(m.active("A"), Some(1));
+        // A new monitor also gets one.
+        m.set_monitors(&["A".to_string(), "B".to_string(), "C".to_string()]);
+        assert_eq!(m.workspace_count("C"), 1);
+        assert_eq!(m.workspace_count("missing"), 0);
+    }
+
     #[test]
     fn switch_hides_old_and_shows_new_on_one_monitor_only() {
-        let mut m = two();
-        m.assign(1, "A");
-        m.assign(2, "A");
+        let mut m = layout_a(&[&[1], &[2]]);
         m.assign(10, "B");
-        m.move_window(2, 2, &up); // hidden on A
-        assert_eq!(m.hidden_windows(), vec![2]);
         let acts = m.switch("A", 2, &up);
         assert_eq!(acts, vec![Action::Show(2), Action::Hide(1), Action::Focus(2)]);
         assert_eq!(m.active("A"), Some(2));
@@ -303,30 +483,126 @@ mod tests {
     }
 
     #[test]
-    fn switch_to_active_is_noop() {
-        let mut m = two();
-        m.assign(1, "A");
+    fn switch_to_active_or_beyond_count_is_noop() {
+        let mut m = layout_a(&[&[1], &[2]]);
         assert!(m.switch("A", 1, &up).is_empty());
         assert!(m.switch("A", 0, &up).is_empty());
-        assert!(m.switch("A", 10, &up).is_empty());
+        assert!(m.switch("A", 3, &up).is_empty());
+        assert!(m.switch("A", 9, &up).is_empty());
         assert!(m.switch("missing", 2, &up).is_empty());
+        assert_eq!(m.active("A"), Some(1));
     }
 
     #[test]
-    fn switch_to_empty_workspace_has_no_focus() {
+    fn move_right_creates_a_workspace() {
         let mut m = two();
         m.assign(1, "A");
-        assert_eq!(m.switch("A", 3, &up), vec![Action::Hide(1)]);
+        m.assign(2, "A");
+        assert_eq!(m.next_workspace_id(), 3);
+        let plan = m.neighbor_plan(2, 1).expect("plan");
+        assert_eq!((plan.dir, plan.from, plan.to), (1, 1, 3));
+        let acts = m.move_to_neighbor(2, 1, &up);
+        assert_eq!(acts, vec![Action::Hide(1), Action::Focus(2)]);
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.active("A"), Some(2));
+        assert_eq!(m.workspace_of(2), Some(2));
+        assert_eq!(m.workspace_id_of(2), Some(3));
+        assert!(m.is_hidden(1));
+        assert!(!m.is_hidden(2));
+    }
+
+    #[test]
+    fn move_left_on_first_creates_and_reindexes() {
+        let mut m = layout_a(&[&[1, 2], &[3]]);
+        let old_id = m.workspace_id("A", 1).unwrap();
+        let plan = m.neighbor_plan(2, -1).expect("plan");
+        assert_eq!(plan.dir, -1);
+        assert_eq!(plan.from, old_id);
+        let acts = m.move_to_neighbor(2, -1, &up);
+        assert_eq!(acts, vec![Action::Hide(1), Action::Focus(2)]);
+        assert_eq!(m.workspace_count("A"), 3);
+        // The new workspace is first. The old numbers moved up.
+        assert_eq!(m.active("A"), Some(1));
+        assert_eq!(m.workspace_of(2), Some(1));
+        assert_eq!(m.workspace_of(1), Some(2));
+        assert_eq!(m.workspace_of(3), Some(3));
+        assert_eq!(m.workspace_id("A", 2), Some(old_id));
+        assert_eq!(m.workspace_id("A", 1), Some(plan.to));
+    }
+
+    #[test]
+    fn move_to_existing_neighbor_follows_and_removes_empty_old() {
+        let mut m = layout_a(&[&[1], &[2]]);
+        let acts = m.move_to_neighbor(1, 1, &up);
+        assert_eq!(acts, vec![Action::Show(2), Action::Focus(1)]);
+        // The old workspace is empty now: removed. Both windows are on the one workspace.
+        assert_eq!(m.workspace_count("A"), 1);
+        assert_eq!(m.active("A"), Some(1));
+        assert_eq!(m.workspace_of(1), Some(1));
+        assert_eq!(m.workspace_of(2), Some(1));
+        assert!(m.hidden_windows().is_empty());
+        assert_eq!(m.take_removed().len(), 1);
+    }
+
+    #[test]
+    fn empty_workspace_is_removed_on_leave() {
+        let mut m = layout_a(&[&[1], &[2]]);
+        // Move window 1 away from the active workspace by number: the active one stays, even if empty.
+        m.move_window(1, 2, &up);
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.window_count("A", 1), 0);
+        // Leave it: it is removed and the numbers close the gap.
+        let acts = m.switch("A", 2, &up);
+        assert!(acts.contains(&Action::Focus(1)));
+        assert_eq!(m.workspace_count("A"), 1);
+        assert_eq!(m.active("A"), Some(1));
+        assert_eq!(m.take_removed().len(), 1);
+    }
+
+    #[test]
+    fn empty_inactive_workspace_after_a_move_is_removed() {
+        let mut m = layout_a(&[&[1], &[2], &[3]]);
+        m.switch("A", 3, &up); // active is 3, workspaces 1 and 2 hold hidden windows
+        m.move_window(2, 3, &up); // workspace 2 is empty and not active
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.active("A"), Some(2)); // the index follows the gap
+        assert_eq!(m.workspace_of(2), Some(2));
+        assert_eq!(m.workspace_of(1), Some(1));
+    }
+
+    #[test]
+    fn never_remove_the_last_or_the_active_workspace() {
+        let mut m = two();
+        m.assign(1, "A");
+        m.remove(1);
+        assert_eq!(m.workspace_count("A"), 1);
+        assert_eq!(m.active("A"), Some(1));
+        // Two workspaces, the window of the active one is destroyed: the active one stays.
+        let mut m = layout_a(&[&[1], &[2]]);
+        m.remove(1);
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.active("A"), Some(1));
+        // The window of the inactive one is destroyed: that workspace goes.
+        m.remove(2);
+        assert_eq!(m.workspace_count("A"), 1);
+    }
+
+    #[test]
+    fn number_keys_beyond_the_count_do_nothing() {
+        let mut m = layout_a(&[&[1], &[2]]);
+        assert!(m.move_window(1, 3, &up).is_empty());
+        assert!(m.move_window(1, 9, &up).is_empty());
+        assert!(m.move_window(1, 0, &up).is_empty());
+        assert_eq!(m.workspace_of(1), Some(1));
+        assert_eq!(m.workspace_count("A"), 2);
     }
 
     #[test]
     fn move_window_to_other_workspace() {
-        let mut m = two();
-        m.assign(1, "A");
-        m.assign(2, "A");
-        let acts = m.move_window(2, 4, &up);
+        let mut m = layout_a(&[&[1, 2], &[3]]);
+        let acts = m.move_window(2, 2, &up);
         assert_eq!(acts, vec![Action::Hide(2), Action::Focus(1)]);
-        assert_eq!(m.workspace_of(2), Some(4));
+        assert_eq!(m.workspace_of(2), Some(2));
         assert!(m.is_hidden(2));
         // Move it back to the active workspace.
         assert_eq!(m.move_window(2, 1, &up), vec![Action::Show(2)]);
@@ -337,140 +613,122 @@ mod tests {
 
     #[test]
     fn window_moved_between_monitors() {
-        let mut m = two();
-        m.assign(1, "A");
-        m.switch("B", 3, &up);
+        let mut m = layout_a(&[&[1], &[2]]);
+        m.set_layout("B", &[&[10], &[11]], 1);
         assert!(m.assign(1, "A").is_empty());
         assert!(m.assign(1, "B").is_empty());
         assert_eq!(m.monitor_of(1), Some("B"));
-        assert_eq!(m.workspace_of(1), Some(3));
+        assert_eq!(m.workspace_of(1), Some(2));
         assert!(!m.is_hidden(1));
+        // Workspace 1 of A is empty but active, so it stays.
+        assert_eq!(m.workspace_count("A"), 2);
+    }
+
+    #[test]
+    fn window_leaving_an_inactive_workspace_of_a_monitor_removes_it() {
+        let mut m = layout_a(&[&[1], &[2]]);
+        m.set_layout("B", &[&[10]], 0);
+        // The hidden window 2 is moved to monitor B (assign moves it and shows it).
+        assert_eq!(m.assign(2, "B"), vec![Action::Show(2)]);
+        assert_eq!(m.workspace_count("A"), 1);
     }
 
     #[test]
     fn window_destroyed_while_hidden() {
-        let mut m = two();
-        m.assign(1, "A");
-        m.switch("A", 2, &up);
-        assert!(m.is_hidden(1));
-        assert!(m.remove(1));
-        assert!(!m.is_hidden(1));
-        assert!(m.switch("A", 1, &up).is_empty());
-        assert!(!m.remove(1));
+        let mut m = layout_a(&[&[1], &[2]]);
+        assert!(m.is_hidden(2));
+        assert!(m.remove(2));
+        assert!(!m.is_hidden(2));
+        assert!(m.switch("A", 2, &up).is_empty()); // the workspace is gone
+        assert!(!m.remove(2));
     }
 
     #[test]
     fn prune_removes_dead_windows() {
-        let mut m = two();
-        m.assign(1, "A");
-        m.assign(2, "A");
-        m.switch("A", 2, &up);
-        assert_eq!(m.prune(|w| w != 1), vec![1]);
-        assert_eq!(m.switch("A", 1, &up), vec![Action::Show(2), Action::Focus(2)]);
+        let mut m = layout_a(&[&[1], &[2, 3]]);
+        assert_eq!(m.prune(|w| w != 2), vec![2]);
+        assert_eq!(m.switch("A", 2, &up), vec![Action::Show(3), Action::Hide(1), Action::Focus(3)]);
     }
 
     #[test]
     fn removed_monitor_shows_its_hidden_windows() {
         let mut m = two();
-        m.assign(1, "B");
-        m.assign(2, "B");
+        m.set_layout("B", &[&[1], &[2]], 0);
+        m.mark_hidden(2);
         m.assign(3, "A");
-        m.move_window(2, 5, &up);
-        m.switch("A", 2, &up);
-        assert_eq!(m.hidden_windows(), vec![2, 3]);
         let acts = m.set_monitors(&["A".to_string()]);
         assert_eq!(acts, vec![Action::Show(2)]);
         assert!(!m.is_tracked(1));
         assert!(!m.is_tracked(2));
-        assert_eq!(m.hidden_windows(), vec![3]);
-        assert_eq!(m.active("A"), Some(2));
+        assert!(m.is_tracked(3));
         assert_eq!(m.monitor_ids(), vec!["A".to_string()]);
     }
 
     #[test]
-    fn added_monitor_starts_on_workspace_one() {
-        let mut m = two();
-        m.switch("A", 4, &up);
-        m.set_monitors(&["A".to_string(), "B".to_string(), "C".to_string()]);
-        assert_eq!(m.active("A"), Some(4));
-        assert_eq!(m.active("C"), Some(1));
-    }
-
-    #[test]
     fn touch_sets_focus_order() {
-        let mut m = two();
-        m.assign(1, "A");
-        m.assign(2, "A");
+        let mut m = layout_a(&[&[1, 2], &[3]]);
         m.touch(1);
         m.switch("A", 2, &up);
-
         // Window 1 was the most recent, so it gets the focus.
         assert_eq!(
             m.switch("A", 1, &up),
-            vec![Action::Show(2), Action::Show(1), Action::Focus(1)]
+            vec![Action::Show(2), Action::Show(1), Action::Hide(3), Action::Focus(1)]
         );
     }
 
     #[test]
     fn invisible_windows_are_not_hidden() {
-        let mut m = two();
-        m.assign(1, "A");
-        m.assign(2, "A");
+        let mut m = layout_a(&[&[1, 2], &[3]]);
         let acts = m.switch("A", 2, &|w| w != 1);
-        assert_eq!(acts, vec![Action::Hide(2)]);
-        assert!(!m.is_hidden(1));
-        assert!(m.move_window(1, 3, &|_| false).is_empty());
+        assert_eq!(acts, vec![Action::Show(3), Action::Hide(2), Action::Focus(3)]);
         assert!(!m.is_hidden(1));
     }
 
     #[test]
     fn visible_window_on_inactive_workspace_moves_to_active() {
-        let mut m = two();
-        m.assign(1, "A");
+        let mut m = layout_a(&[&[1], &[2]]);
         m.switch("A", 2, &|_| false); // window 1 not visible: not hidden
         assert_eq!(m.workspace_of(1), Some(1));
         assert!(m.assign(1, "A").is_empty());
-        assert_eq!(m.workspace_of(1), Some(2));
-        // A hidden window stays where it is.
-        m.assign(2, "A");
-        m.switch("A", 3, &up);
-        assert!(m.assign(2, "A").is_empty());
-        assert_eq!(m.workspace_of(2), Some(2));
+        // The window joins the active workspace. The old one is empty and not active: removed.
+        assert_eq!(m.workspace_count("A"), 1);
+        assert_eq!(m.workspace_id_of(1), m.workspace_id_of(2));
     }
 
     #[test]
     fn active_focus_is_last_window_that_is_not_hidden() {
-        let mut m = two();
-        m.assign(1, "A");
-        m.assign(2, "A");
+        let mut m = layout_a(&[&[1, 2], &[3]]);
         assert_eq!(m.active_focus("A"), Some(2));
-        m.switch("A", 2, &up);
-        assert_eq!(m.active_focus("A"), None);
-        m.switch("A", 1, &up);
-        m.unmark_hidden(2);
-        m.switch("A", 3, &|w| w == 1);
-        // Window 2 is not marked hidden but is on workspace 1: not active now.
-        assert_eq!(m.active_focus("A"), None);
+        m.mark_hidden(2);
+        assert_eq!(m.active_focus("A"), Some(1));
         assert_eq!(m.active_focus("missing"), None);
     }
 
     #[test]
     fn unmark_hidden_keeps_window_tracked() {
-        let mut m = two();
-        m.assign(1, "A");
-        m.switch("A", 2, &up);
-        assert!(m.unmark_hidden(1));
-        assert!(m.is_tracked(1));
+        let mut m = layout_a(&[&[1], &[2]]);
+        assert!(m.unmark_hidden(2));
+        assert!(m.is_tracked(2));
         assert!(m.hidden_windows().is_empty());
-        assert!(m.switch("A", 1, &up).iter().all(|a| !matches!(a, Action::Show(_))));
     }
 
     #[test]
     fn show_all_clears_hidden() {
+        let mut m = layout_a(&[&[1], &[2]]);
+        assert_eq!(m.show_all(), vec![Action::Show(2)]);
+        assert!(m.hidden_windows().is_empty());
+    }
+
+    #[test]
+    fn workspace_ids_are_stable_and_never_reused() {
         let mut m = two();
         m.assign(1, "A");
-        m.switch("A", 2, &up);
-        assert_eq!(m.show_all(), vec![Action::Show(1)]);
-        assert!(m.hidden_windows().is_empty());
+        let first = m.active_id("A").unwrap();
+        m.move_to_neighbor(1, 1, &up); // new workspace, the first one is empty and removed
+        let second = m.active_id("A").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(m.workspace_count("A"), 1);
+        assert!(m.next_workspace_id() > second);
+        assert!(m.take_removed().iter().any(|(mon, id)| mon == "A" && *id == first));
     }
 }
