@@ -692,6 +692,24 @@ impl App {
         }
     }
 
+    /// Monitor and workspace of a tracked window.
+    fn window_loc(&self, id: Hwnd) -> Option<(String, usize)> {
+        Some((self.model.monitor_of(id)?.to_string(), self.model.workspace_of(id)?))
+    }
+
+    /// A window opened, closed or moved to another place: the snapshots of the old and the new
+    /// workspace are not right any more.
+    fn invalidate_changed(&mut self, before: Option<(String, usize)>, after: Option<(String, usize)>) {
+        if before == after {
+            return;
+        }
+        if let Some(an) = self.anim.as_mut() {
+            for (mon, ws) in before.into_iter().chain(after) {
+                an.invalidate(&mon, Some(ws));
+            }
+        }
+    }
+
     fn on_window_seen(&mut self, h: HWND) {
         let id = id_of(h);
         if self.model.is_hidden(id) {
@@ -711,7 +729,9 @@ impl App {
             return;
         }
         if let Some(name) = monitor_of_window(h) {
+            let before = self.window_loc(id);
             self.apply(|m| m.assign(id, &name));
+            self.invalidate_changed(before, self.window_loc(id));
         }
     }
 
@@ -744,9 +764,8 @@ impl App {
             && self.model.window_count(monitor, from) + self.model.window_count(monitor, ws) > 0
         {
             animating = an.begin(monitor, geo, from, ws);
-            if animating {
-                arm_anim_backstop();
-            }
+            // Also when begin gave up: a late worker can still show the overlay.
+            arm_anim_backstop();
         }
         let mut focused = false;
         self.apply(|m| {
@@ -830,10 +849,12 @@ impl App {
         let id = id_of(h);
         match event {
             EVENT_OBJECT_DESTROY => {
+                let before = self.window_loc(id);
                 self.apply(|m| {
                     m.remove(id);
                     Vec::new()
                 });
+                self.invalidate_changed(before, None);
                 self.rehide.remove(&id);
                 self.last_hide.remove(&id);
             }

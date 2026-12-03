@@ -23,6 +23,8 @@ pub struct Gfx {
     dup: Option<IDXGIOutputDuplication>,
     swap: IDXGISwapChain1,
     pub hwnd: HWND,
+    /// Destroys the overlay window when the Gfx goes away.
+    _overlay: OverlayGuard,
     pub w: i32,
     pub h: i32,
     /// Position of the work area inside the output.
@@ -111,20 +113,12 @@ impl Gfx {
             if let Ok(d) = device.cast::<IDXGIDevice1>() {
                 let _ = d.SetMaximumFrameLatency(1);
             }
-            // One frame in the queue: Present(1) then follows the vsync of the monitor.
-            if let Ok(d) = device.cast::<IDXGIDevice1>() {
-                let _ = d.SetMaximumFrameLatency(1);
-            }
             let ctx = ctx.ok_or("no context")?;
 
-            let hwnd = create_overlay(work)?;
-            let swap = match create_swap(&adapter, &device, hwnd, w, h) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = DestroyWindow(hwnd);
-                    return Err(e);
-                }
-            };
+            // The guard destroys the overlay on every error path below.
+            let guard = OverlayGuard(owner_create(work)?);
+            let hwnd = guard.0;
+            let swap = create_swap(&adapter, &device, hwnd, w, h)?;
             let dup = output.DuplicateOutput(&device).map_err(err("DuplicateOutput"))?;
             Ok(Gfx {
                 latest: make_tex(&device, w, h)?,
@@ -137,6 +131,7 @@ impl Gfx {
                 dup: Some(dup),
                 swap,
                 hwnd,
+                _overlay: guard,
                 w,
                 h,
                 ox: work.left - mon_rect.left,
@@ -156,9 +151,10 @@ impl Gfx {
             let mut res: Option<IDXGIResource> = None;
             match dup.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
                 Ok(()) => {
-                    let tex: Result<ID3D11Texture2D, _> = res.ok_or("no frame resource")?.cast();
+                    // No early return here: ReleaseFrame must run on every path.
+                    let tex: Option<ID3D11Texture2D> = res.and_then(|r| r.cast().ok());
                     let mut got = false;
-                    if let Ok(tex) = tex
+                    if let Some(tex) = tex
                         && (info.LastPresentTime != 0 || !self.have_latest)
                     {
                         let b = D3D11_BOX {
@@ -178,15 +174,21 @@ impl Gfx {
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(false),
                 Err(e) => {
-                    // Access lost (for example a secure desktop): make a new duplication.
-                    self.dup = self.output.DuplicateOutput(&self.device).ok();
+                    // Access lost (lock screen, UAC, Ctrl+Alt+Del, mode change). Drop the old duplication
+                    // first. If a new one fails, `has_dup` is false and the caller builds a new Gfx.
+                    self.dup = None;
                     self.have_latest = false;
+                    self.dup = self.output.DuplicateOutput(&self.device).ok();
                     Err(format!("AcquireNextFrame: {e}"))
                 }
             }
         }
     }
 
+    /// False if the duplication was lost and could not be made again.
+    pub fn has_dup(&self) -> bool {
+        self.dup.is_some()
+    }
     pub fn has_latest(&self) -> bool {
         self.have_latest
     }
@@ -270,7 +272,6 @@ impl Gfx {
 
     pub fn show(&self) {
         unsafe {
-            let _ = SetLayeredWindowAttributes(self.hwnd, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -322,12 +323,12 @@ impl Gfx {
     }
 }
 
-impl Drop for Gfx {
+/// Owns an overlay window. The drop removes it from the registry and destroys it.
+struct OverlayGuard(HWND);
+
+impl Drop for OverlayGuard {
     fn drop(&mut self) {
-        unregister_overlay(self.hwnd.0 as isize);
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-        }
+        owner_destroy(self.0.0 as isize);
     }
 }
 
@@ -347,14 +348,34 @@ pub fn overlay_handles() -> Vec<isize> {
     lock_overlays().clone()
 }
 
-/// Hide an overlay. This works from any thread and does not wait for the owner thread of the window:
-/// the alpha goes to zero and the hide is asynchronous.
-pub fn hide_overlay(h: isize) {
+/// True if the handle is an overlay window of this process.
+fn is_our_overlay(h: isize) -> bool {
     unsafe {
         let w = HWND(h as *mut c_void);
-        let _ = SetLayeredWindowAttributes(w, windows::Win32::Foundation::COLORREF(0), 0, LWA_ALPHA);
+        if !IsWindow(Some(w)).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        if pid != windows::Win32::System::Threading::GetCurrentProcessId() {
+            return false;
+        }
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(w, &mut class).max(0) as usize;
+        String::from_utf16_lossy(&class[..n]) == OVERLAY_CLASS
+    }
+}
+
+/// Hide an overlay from any thread. The overlay belongs to the overlay owner thread, which does
+/// nothing else, so the (asynchronous) request is handled even if a render thread hangs.
+/// It acts only on an overlay window of this process.
+pub fn hide_overlay(h: isize) {
+    if !is_our_overlay(h) {
+        return;
+    }
+    unsafe {
         let _ = SetWindowPos(
-            w,
+            HWND(h as *mut c_void),
             None,
             0,
             0,
@@ -371,14 +392,91 @@ pub fn hide_all_overlays() {
     }
 }
 
+// ---- Overlay owner thread ----
+//
+// All overlay windows belong to one small thread that only pumps messages. The render threads
+// draw into the swap chains, but they own no window. A hung render thread can then not stop a
+// hide request: the owner thread handles it.
+
+const OVERLAY_CLASS: &str = "indi_anim_overlay";
+const WM_OWNER: u32 = WM_APP + 7;
+
+enum OwnerCmd {
+    Create(RECT, std::sync::mpsc::Sender<Result<isize, String>>),
+    Destroy(isize),
+}
+
+struct Owner {
+    tid: u32,
+    tx: std::sync::mpsc::Sender<OwnerCmd>,
+}
+
+static OWNER: std::sync::Mutex<Option<Owner>> = std::sync::Mutex::new(None);
+
+fn owner_send(cmd: OwnerCmd) -> Result<(), String> {
+    let mut g = OWNER.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u32>();
+        std::thread::Builder::new()
+            .name("indi-anim-overlay-owner".to_string())
+            .spawn(move || owner_main(rx, ready_tx))
+            .map_err(err("spawn overlay owner"))?;
+        let tid = ready_rx.recv_timeout(std::time::Duration::from_secs(2)).map_err(err("overlay owner start"))?;
+        *g = Some(Owner { tid, tx });
+    }
+    let o = g.as_ref().ok_or("no overlay owner")?;
+    o.tx.send(cmd).map_err(err("overlay owner send"))?;
+    unsafe { PostThreadMessageW(o.tid, WM_OWNER, WPARAM(0), LPARAM(0)) }.map_err(err("overlay owner post"))
+}
+
+fn owner_main(rx: std::sync::mpsc::Receiver<OwnerCmd>, ready: std::sync::mpsc::Sender<u32>) {
+    unsafe {
+        let mut msg = MSG::default();
+        // Make the message queue before the start is reported.
+        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+        let _ = ready.send(windows::Win32::System::Threading::GetCurrentThreadId());
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if msg.hwnd.0.is_null() && msg.message == WM_OWNER {
+                while let Ok(cmd) = rx.try_recv() {
+                    match cmd {
+                        OwnerCmd::Create(work, reply) => {
+                            let _ = reply.send(create_overlay(work).map(|h| h.0 as isize));
+                        }
+                        OwnerCmd::Destroy(h) => {
+                            unregister_overlay(h);
+                            let _ = DestroyWindow(HWND(h as *mut c_void));
+                        }
+                    }
+                }
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Make an overlay window (hidden) on the owner thread.
+pub fn owner_create(work: RECT) -> Result<HWND, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    owner_send(OwnerCmd::Create(work, tx))?;
+    let h = rx.recv_timeout(std::time::Duration::from_secs(2)).map_err(err("overlay create"))??;
+    Ok(HWND(h as *mut c_void))
+}
+
+fn owner_destroy(h: isize) {
+    unregister_overlay(h);
+    let _ = owner_send(OwnerCmd::Destroy(h));
+}
 unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(h, m, w, l) }
 }
 
-unsafe fn create_overlay(work: RECT) -> Result<HWND, String> {
+fn create_overlay(work: RECT) -> Result<HWND, String> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).map_err(err("GetModuleHandleW"))?.into();
-        let class = w!("indi_anim_overlay");
+        let class = w!("indi_anim_overlay"); // same text as OVERLAY_CLASS
         let wc = WNDCLASSW { lpfnWndProc: Some(overlay_proc), hInstance: hinst, lpszClassName: class, ..Default::default() };
         RegisterClassW(&wc); // fails if the class exists: that is fine
         let hwnd = CreateWindowExW(
@@ -425,5 +523,53 @@ unsafe fn create_swap(adapter: &IDXGIAdapter1, device: &ID3D11Device, hwnd: HWND
             Flags: 0,
         };
         factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None).map_err(err("CreateSwapChainForHwnd"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The overlay belongs to the owner thread, so a hide request works while a render thread
+    /// is blocked. The test window is 1x1 pixel and far outside every monitor: it is not seen.
+    #[test]
+    fn hide_works_while_a_render_thread_hangs() {
+        let off = RECT { left: -32000, top: -32000, right: -31999, bottom: -31999 };
+        let h = owner_create(off).expect("overlay");
+        assert!(overlay_handles().contains(&(h.0 as isize)));
+        assert!(is_our_overlay(h.0 as isize));
+        unsafe {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), -32000, -32000, 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            assert!(IsWindowVisible(h).as_bool());
+        }
+        // A "render thread" that is blocked and never reads messages. It owns no window.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let hung = std::thread::spawn(move || {
+            let _ = release_rx.recv();
+        });
+        let t = std::time::Instant::now();
+        hide_all_overlays();
+        while unsafe { IsWindowVisible(h).as_bool() } && t.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(unsafe { !IsWindowVisible(h).as_bool() }, "overlay still visible");
+        let _ = release_tx.send(());
+        let _ = hung.join();
+        // The guard removes the window and the registry entry.
+        drop(OverlayGuard(h));
+        let t = std::time::Instant::now();
+        while is_our_overlay(h.0 as isize) && t.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!is_our_overlay(h.0 as isize));
+        assert!(!overlay_handles().contains(&(h.0 as isize)));
+    }
+
+    #[test]
+    fn hide_ignores_windows_that_are_not_overlays() {
+        // The desktop window is not an overlay: it must be left alone.
+        let desktop = unsafe { GetDesktopWindow() };
+        assert!(!is_our_overlay(desktop.0 as isize));
+        assert!(!is_our_overlay(0));
     }
 }

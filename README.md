@@ -50,7 +50,8 @@ The constants (curve, timing, limits) are in `src/anim/spring.rs`.
 
 Safety:
 
-- A watchdog removes the overlay at most 1.5 s after the start. The main thread has a second timer (1.6 s). Tray Exit, `WM_ENDSESSION`, a panic, a fatal error and a display change remove all overlays first.
+- All overlay windows belong to one small thread that only handles messages. The render threads draw into the swap chains but own no window. A hide request from the main thread, the exit paths or the backstop timer is therefore handled even if a render thread hangs. A hide request acts only on windows of class `indi_anim_overlay` of this process.
+- A watchdog removes the overlay at most 1.5 s after the start. The main thread has a second timer (1.6 s). It starts at every switch, also when the animation gave up. Tray Exit, `WM_ENDSESSION`, a panic, a fatal error and a display change remove all overlays first.
 - If the capture or the GPU fails, indi logs it once and uses the instant cloak switch.
 - Set the environment variable `INDI_NO_ANIM` to turn the animation off. The old workspace number box appears then.
 - There is no number box during a slide.
@@ -102,7 +103,7 @@ The binary is `target\release\indi.exe`.
 ## Known limitations
 
 - Animation: the incoming picture can be old for a moment (the snapshot of the last visit, or a dark background if there is none). The live picture replaces it after the switch.
-- Animation: the snapshot of a workspace is not refreshed when a window of a workspace that you do not see changes. The snapshots of the target and the source workspace of "move window" are dropped.
+- Animation: the snapshot of a workspace is dropped when a window opens, closes or moves to or from it, and on "move window". Changes of the content inside a window that you do not see are not tracked.
 - Animation: input is not blocked. Clicks and keys go to the windows under the overlay during the slide.
 - Animation: protected content (some video) can look black in a snapshot. Rotated monitors do not animate. The capture is lost on the secure desktop (UAC), and indi then uses the instant switch.
 - Animation: there is no trackpad gesture yet. The slide runs from a hotkey only.
