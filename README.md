@@ -21,7 +21,7 @@ indi emulates workspaces:
 |---|---|
 | Win+Ctrl+Alt+1..9 | Switch to workspace N on the current monitor |
 | Win+Ctrl+Alt+Shift+1..9 | Move the foreground window to workspace N |
-| Win+Ctrl+Alt+Left / Right | Previous / next workspace (wraps) |
+| Ctrl+Alt+Left / Right | Previous / next workspace (wraps) |
 
 The current monitor is the monitor of the foreground window.
 If there is no usable foreground window, it is the monitor under the cursor.
@@ -51,6 +51,7 @@ The binary is `target\release\indi.exe`.
 
 ## Known limitations
 
+- Some Intel graphics drivers use Ctrl+Alt+arrows for screen rotation. Then indi cannot register the prev/next hotkeys. indi logs this and continues.
 - A non-elevated indi cannot hide elevated windows. indi logs a warning. After 3 tries in 5 seconds, indi stops to hide that window and leaves it visible.
 - A hidden window leaves the taskbar. You can reach it only when you switch back.
 - Some apps show themselves again. indi hides them again (up to 3 tries in 5 seconds), but a window can flicker.
