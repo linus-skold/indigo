@@ -181,10 +181,18 @@ impl Model {
         self.locate(hwnd).map(|(mi, si, _)| self.monitors[mi].spaces[si].id)
     }
 
+    #[cfg(test)]
     /// Most recent window of the active workspace of a monitor that is not hidden.
     pub fn active_focus(&self, monitor: &str) -> Option<Hwnd> {
         let m = &self.monitors[self.index(monitor)?];
         m.spaces[m.active].windows.iter().rev().copied().find(|w| !self.hidden.contains(w))
+    }
+
+    /// The windows of the active workspace that are not hidden, most recent first.
+    pub fn active_candidates(&self, monitor: &str) -> Vec<Hwnd> {
+        let Some(i) = self.index(monitor) else { return Vec::new() };
+        let m = &self.monitors[i];
+        m.spaces[m.active].windows.iter().rev().copied().filter(|w| !self.hidden.contains(w)).collect()
     }
 
     /// Number of windows of one workspace.
@@ -708,6 +716,15 @@ mod tests {
         // The window joins the active workspace. The old one is empty and not active: removed.
         assert_eq!(m.workspace_count("A"), 1);
         assert_eq!(m.workspace_id_of(1), m.workspace_id_of(2));
+    }
+
+    #[test]
+    fn active_candidates_are_most_recent_first_and_skip_hidden() {
+        let mut m = layout_a(&[&[1, 2, 3], &[4]]);
+        assert_eq!(m.active_candidates("A"), vec![3, 2, 1]);
+        m.mark_hidden(3);
+        assert_eq!(m.active_candidates("A"), vec![2, 1]);
+        assert!(m.active_candidates("missing").is_empty());
     }
 
     #[test]

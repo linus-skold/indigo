@@ -178,6 +178,55 @@ pub fn restore_uses_swp(method: Method) -> bool {
     method == Method::Hide
 }
 
+/// What the foreground window is, for the focus decision after a user switch.
+#[derive(Debug, Clone, Copy)]
+pub struct FgInfo<'a> {
+    /// The monitor of the window (None if unknown).
+    pub monitor: Option<&'a str>,
+    /// indi hid this window.
+    pub hidden: bool,
+    /// The window covers its whole monitor.
+    pub fullscreen: bool,
+    /// The desktop or the taskbar.
+    pub shell: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTarget {
+    /// Do not change the foreground window.
+    Nothing,
+    /// Focus this window.
+    Window(isize),
+    /// Focus the desktop (only for a window that indi just hid on the switched monitor).
+    Shell,
+}
+
+/// Decide the focus after a switch or a move that the user started on `switched`.
+/// `candidate` is the most recent visible window of the active workspace of that monitor.
+/// The foreground window of another monitor, and a window that covers its monitor, are not
+/// taken away: this would make the taskbar show over a fullscreen window.
+pub fn focus_target(fg: Option<FgInfo>, switched: &str, candidate: Option<isize>) -> FocusTarget {
+    let window = |c: Option<isize>| c.map_or(FocusTarget::Nothing, FocusTarget::Window);
+    let Some(f) = fg else { return window(candidate) };
+    if f.shell {
+        return window(candidate);
+    }
+    let same = f.monitor == Some(switched);
+    if f.hidden {
+        // The window that had the focus is hidden now. Only on the switched monitor we move the focus.
+        return if same { candidate.map_or(FocusTarget::Shell, FocusTarget::Window) } else { FocusTarget::Nothing };
+    }
+    if !same || f.fullscreen {
+        return FocusTarget::Nothing;
+    }
+    window(candidate)
+}
+
+/// Does a window rectangle cover a whole monitor rectangle? (left, top, right, bottom)
+pub fn covers(window: (i32, i32, i32, i32), monitor: (i32, i32, i32, i32)) -> bool {
+    window.0 <= monitor.0 && window.1 <= monitor.1 && window.2 >= monitor.2 && window.3 >= monitor.3
+}
+
 /// Why a show of a window is not complete, or None if it is. A window with a cloak call that
 /// still runs is never complete: the call can land after the show.
 pub fn show_problem(still_cloaked: bool, cloak_call_in_flight: bool) -> Option<&'static str> {
@@ -219,6 +268,56 @@ mod tests {
         assert!(!set_entry_method(&mut list, 7, Method::Hide, 70, true));
         assert!(set_entry_method(&mut list, 8, Method::Hide, 80, false));
         assert_eq!(list.len(), 2);
+    }
+
+    fn fg<'a>(monitor: &'a str, hidden: bool, fullscreen: bool, shell: bool) -> Option<FgInfo<'a>> {
+        Some(FgInfo { monitor: Some(monitor), hidden, fullscreen, shell })
+    }
+
+    #[test]
+    fn focus_is_not_taken_from_another_monitor() {
+        // A fullscreen window on monitor B keeps the focus when the user switches monitor A.
+        assert_eq!(focus_target(fg("B", false, true, false), "A", Some(5)), FocusTarget::Nothing);
+        // A normal window on monitor B too.
+        assert_eq!(focus_target(fg("B", false, false, false), "A", Some(5)), FocusTarget::Nothing);
+        // Also if the window on B is hidden by indi: nothing for monitor A to do.
+        assert_eq!(focus_target(fg("B", true, false, false), "A", Some(5)), FocusTarget::Nothing);
+        // A foreground window with an unknown monitor is left alone.
+        let unknown = Some(FgInfo { monitor: None, hidden: false, fullscreen: false, shell: false });
+        assert_eq!(focus_target(unknown, "A", Some(5)), FocusTarget::Nothing);
+    }
+
+    #[test]
+    fn focus_moves_on_the_switched_monitor() {
+        // The window on A is not hidden and not fullscreen: focus the MRU candidate.
+        assert_eq!(focus_target(fg("A", false, false, false), "A", Some(5)), FocusTarget::Window(5));
+        assert_eq!(focus_target(fg("A", false, false, false), "A", None), FocusTarget::Nothing);
+        // A fullscreen window on A that indi did not hide keeps the focus.
+        assert_eq!(focus_target(fg("A", false, true, false), "A", Some(5)), FocusTarget::Nothing);
+        // The desktop or no foreground window: focus the candidate, never the shell.
+        assert_eq!(focus_target(fg("B", false, false, true), "A", Some(5)), FocusTarget::Window(5));
+        assert_eq!(focus_target(fg("A", false, false, true), "A", None), FocusTarget::Nothing);
+        assert_eq!(focus_target(None, "A", Some(5)), FocusTarget::Window(5));
+        assert_eq!(focus_target(None, "A", None), FocusTarget::Nothing);
+    }
+
+    #[test]
+    fn shell_is_only_the_last_resort_for_a_window_that_indi_hid_on_the_same_monitor() {
+        // The window that had the focus on A is hidden: a visible window first, the desktop last.
+        assert_eq!(focus_target(fg("A", true, false, false), "A", Some(5)), FocusTarget::Window(5));
+        assert_eq!(focus_target(fg("A", true, false, false), "A", None), FocusTarget::Shell);
+        // A hidden fullscreen window on A: same.
+        assert_eq!(focus_target(fg("A", true, true, false), "A", None), FocusTarget::Shell);
+    }
+
+    #[test]
+    fn a_window_covers_a_monitor_only_if_all_four_sides_do() {
+        let mon = (0, 0, 1920, 1080);
+        assert!(covers((0, 0, 1920, 1080), mon));
+        assert!(covers((-8, -8, 1928, 1088), mon));
+        // A maximized window above the taskbar does not cover the monitor.
+        assert!(!covers((0, 0, 1920, 1040), mon));
+        assert!(!covers((100, 0, 1920, 1080), mon));
     }
 
     #[test]
