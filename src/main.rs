@@ -4,6 +4,7 @@ mod anim;
 mod hide;
 mod model;
 mod overlay;
+mod shell;
 mod util;
 mod win;
 

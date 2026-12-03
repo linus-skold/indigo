@@ -74,7 +74,12 @@ fn hidden_path() -> PathBuf {
     data_dir().join("hidden.json")
 }
 
+/// One lock for every write of hidden.json (the main thread is the only writer in normal
+/// operation. The exit paths run on other threads).
+static FILE_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn save_hidden(entries: &[HiddenEntry]) {
+    let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match serde_json::to_string(entries) {
         Ok(s) => {
             if let Err(e) = fs::write(hidden_path(), s) {
@@ -136,10 +141,110 @@ pub fn auto_switch_allowed(
         && since_auto.is_none_or(|d| d >= Duration::from_secs(1))
 }
 
+/// What the main thread does when a shell call finishes after its caller gave up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LateAction {
+    /// Nothing to do.
+    Nothing,
+    /// A late cloak of a window that the model hides: the record stays as it is. A restore
+    /// uncloaks a window that is still cloaked, whatever the method says.
+    KeepHidden,
+    /// A late cloak of a window that must be visible: it becomes pending (record in hidden.json)
+    /// and the retry uncloaks it.
+    MakePending,
+    /// A late uncloak of a window that the model hides: check at once if it shows.
+    Verify,
+}
+
+/// Set the method of the record of a window (or add a record). Returns true if the list changed.
+/// The cloak fallback calls this and saves the list BEFORE it hides the window with SWP, so a
+/// panic or a kill during the hide leaves a record that says Hide.
+pub fn set_entry_method(entries: &mut Vec<HiddenEntry>, hwnd: isize, method: Method, pid: u32, tab_removed: bool) -> bool {
+    match entries.iter_mut().find(|e| e.hwnd == hwnd) {
+        Some(e) if e.method == method => false,
+        Some(e) => {
+            e.method = method;
+            true
+        }
+        None => {
+            entries.push(HiddenEntry { hwnd, pid, method, tab_removed });
+            true
+        }
+    }
+}
+
+/// Does the restore show a window with SWP without any COM (phase 1)? Only a window that was hidden with SWP.
+pub fn restore_uses_swp(method: Method) -> bool {
+    method == Method::Hide
+}
+
+/// Why a show of a window is not complete, or None if it is. A window with a cloak call that
+/// still runs is never complete: the call can land after the show.
+pub fn show_problem(still_cloaked: bool, cloak_call_in_flight: bool) -> Option<&'static str> {
+    if still_cloaked {
+        Some("still cloaked")
+    } else if cloak_call_in_flight {
+        Some("a cloak call is still running")
+    } else {
+        None
+    }
+}
+
+/// Decide what to do for a late finished call. `cloak` is true for a cloak call, false for an uncloak call.
+pub fn late_action(window_alive: bool, model_hides_it: bool, cloak: bool) -> LateAction {
+    match (window_alive, cloak, model_hides_it) {
+        (false, _, _) => LateAction::Nothing,
+        (true, true, true) => LateAction::KeepHidden,
+        (true, true, false) => LateAction::MakePending,
+        (true, false, true) => LateAction::Verify,
+        (true, false, false) => LateAction::Nothing,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_cloak_fallback_writes_hide_before_the_swp_hide() {
+        // The record says Cloak when the cloak call fails.
+        let mut list = vec![HiddenEntry { hwnd: 7, pid: 70, method: Method::Cloak, tab_removed: true }];
+        assert!(!restore_uses_swp(list[0].method)); // a restore now would skip the SWP show
+        // The fallback updates the record first (and saves it), then it hides the window.
+        assert!(set_entry_method(&mut list, 7, Method::Hide, 70, true));
+        assert!(restore_uses_swp(list[0].method)); // a restore at any later time shows it
+        assert_eq!(list.len(), 1);
+        // No change if the method is the same. A missing record is added.
+        assert!(!set_entry_method(&mut list, 7, Method::Hide, 70, true));
+        assert!(set_entry_method(&mut list, 8, Method::Hide, 80, false));
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn a_show_is_not_complete_while_a_cloak_call_runs() {
+        assert_eq!(show_problem(false, false), None);
+        assert_eq!(show_problem(true, false), Some("still cloaked"));
+        // The window is not cloaked yet, but a cloak call has started: not complete.
+        assert_eq!(show_problem(false, true), Some("a cloak call is still running"));
+        assert!(show_problem(true, true).is_some());
+    }
+
+    #[test]
+    fn late_call_decisions() {
+        // A late cloak: the model hides the window -> keep. The model shows it -> pending.
+        assert_eq!(late_action(true, true, true), LateAction::KeepHidden);
+        assert_eq!(late_action(true, false, true), LateAction::MakePending);
+        // A late uncloak: the model hides the window -> verify. Otherwise nothing.
+        assert_eq!(late_action(true, true, false), LateAction::Verify);
+        assert_eq!(late_action(true, false, false), LateAction::Nothing);
+        // A dead window: nothing.
+        for cloak in [true, false] {
+            for hidden in [true, false] {
+                assert_eq!(late_action(false, hidden, cloak), LateAction::Nothing);
+            }
+        }
+    }
 
     #[test]
     fn merge_keeps_pending_and_first_pid() {

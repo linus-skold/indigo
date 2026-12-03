@@ -106,6 +106,20 @@ The tray menu shows each monitor and its active workspace. Use "Exit" to stop in
 - Only one instance runs. The log is `%LOCALAPPDATA%\indi\indi.log`.
 - If a monitor is removed, indi shows the hidden windows of that monitor.
 
+## A hung explorer
+
+The cloak calls, `DeleteTab`, `AddTab` and the desktop check are COM calls to explorer. A hung explorer can block such a call without a time limit (this is not tested, it follows from how COM works). indi protects itself:
+
+- In normal operation, all these calls run on one separate thread. The main thread waits at most 0.4 s for a cloak, uncloak or desktop answer. After a timeout, the shell counts as busy for 5 s, and calls fail at once. A failed hide falls back to `SWP_HIDEWINDOW`. A failed uncloak makes the window pending. The taskbar button calls are only queued: nobody waits for them.
+- The exit paths (tray Exit, `WM_ENDSESSION`, panic, console handler) and the crash recovery first show every window with `SWP_SHOWWINDOW`, with no COM. Then a helper thread does the uncloak and the `AddTab` with its own objects, and the exit path waits at most 2 s for it. An entry that failed or did not finish in time stays in `hidden.json`. A COM object is made only if an entry needs it.
+- A cloak call that has started cannot be stopped. If its caller gave up (timeout) and the window was hidden with SWP instead, the late cloak can still land. The shell thread keeps a list of such calls: a show of that window is never complete (the window stays pending, with its record in `hidden.json`), and the main thread gets a message when the call ends. It then keeps the window hidden (the record already restores a window that is cloaked and hidden), or makes it pending so that the retry uncloaks it. The exit paths treat these windows, and windows with a started taskbar call, as unfinished and keep them in `hidden.json`. The exit path also closes the queue of the shell thread first, so that no late `DeleteTab` follows the `AddTab`.
+- While the shell is busy (5 s after a timeout), the calls fail at once as "busy". This does not count as a failure of the cloak backend.
+- If a cloak call fails and indi hides the window with SWP instead, it first writes method Hide into the record (mirror and `hidden.json`), and only then hides the window. A panic or a kill in between still leaves a record that makes the restore show the window. I did not add a second rule that would show a not-cloaked, not-visible window with method Cloak: a restore cannot tell such a window from one that closed to the tray, so the rule would show windows that must stay hidden.
+- AddTab calls that the shell thread has queued and not run when the exit starts are run by the exit helper thread. If they fail, the window stays in `hidden.json` with `tab_removed`. The late-call message carries the process id of the window, so a reused handle is ignored.
+- Only a window that was hidden with SWP gets an SWP show on restore. A window with the method cloak is only uncloaked, so a restore that runs twice does not show a window that closed to the tray.
+- Only the main thread writes the list of hidden windows in normal operation (the shell thread sends a message). One lock protects every write of `hidden.json`.
+- A pending window is tried again with a back-off per window (1 s, 2 s, 4 s ... 60 s; back to 1 s after a success or when the shell works again). The first failure is logged, then at most one line a minute for each window. `hidden.json` is written only when the list changes. A shell restart resets the back-off.
+
 ## Build and test
 
 ```
