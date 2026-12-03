@@ -24,6 +24,8 @@ use crate::util::{self, HiddenEntry};
 
 // ---- Hotkey configuration (all hotkeys are defined here) ----
 const BASE_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
+// No MOD_WIN: the shell uses Win+arrow for window snapping and wins.
+const NAV_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
 const MOVE_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(BASE_MODS.0 | MOD_SHIFT.0);
 const ID_SWITCH: i32 = 100; // + workspace number
 const ID_MOVE: i32 = 200; // + workspace number
@@ -701,8 +703,8 @@ fn register_hotkeys(hwnd: HWND) {
         reg(ID_SWITCH + n as i32, BASE_MODS, vk, &format!("switch {n}"));
         reg(ID_MOVE + n as i32, MOVE_MODS, vk, &format!("move {n}"));
     }
-    reg(ID_PREV, BASE_MODS, VK_LEFT.0 as u32, "previous");
-    reg(ID_NEXT, BASE_MODS, VK_RIGHT.0 as u32, "next");
+    reg(ID_PREV, NAV_MODS, VK_LEFT.0 as u32, "previous");
+    reg(ID_NEXT, NAV_MODS, VK_RIGHT.0 as u32, "next");
 }
 
 fn install_hooks() {
