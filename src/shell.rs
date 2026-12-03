@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::UI::Shell::{ITaskbarList, IVirtualDesktopManager, VirtualDesktopManager};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::core::IUnknown;
 
 use crate::hide::{self, Backend, CloakError};
@@ -36,7 +37,7 @@ pub const CALL_TIMEOUT_MS: u64 = 400;
 const BAD_MS: u64 = 5000;
 
 enum Job {
-    Cloak { h: isize, cloak: bool, cancel: Arc<AtomicBool>, reply: Sender<Result<(), CloakError>> },
+    Cloak { h: isize, pid: u32, cloak: bool, cancel: Arc<AtomicBool>, reply: Sender<Result<(), CloakError>> },
     Probe { reply: Sender<Result<(), CloakError>> },
     Desktop { h: isize, reply: Sender<bool> },
     Tab { h: isize, add: bool },
@@ -50,8 +51,11 @@ static IN_FLIGHT: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static TAB_FLIGHT: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 /// Set by `close`: the worker starts no new job.
 static CLOSED: AtomicBool = AtomicBool::new(false);
-/// A busy period ended with a successful call.
+/// Taskbar AddTab calls that were queued and have not ended. A skipped one (after `close`) stays here.
+static TAB_ADD_QUEUED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// A busy period ended with a successful call (one flag for the back-off, one for the failure count).
 static RECOVERED: AtomicBool = AtomicBool::new(false);
+static RECOVERED_CLOAK: AtomicBool = AtomicBool::new(false);
 static WAS_BUSY: AtomicBool = AtomicBool::new(false);
 
 fn lock(v: &Mutex<Vec<isize>>) -> std::sync::MutexGuard<'_, Vec<isize>> {
@@ -68,9 +72,24 @@ pub fn tab_in_flight(h: isize) -> bool {
     lock(&TAB_FLIGHT).contains(&h)
 }
 
-/// True if a call of this window is not finished: a cloak call or a taskbar button call has started.
+/// True if an AddTab call of this window is queued or has not ended.
+pub fn add_tab_queued(h: isize) -> bool {
+    lock(&TAB_ADD_QUEUED).contains(&h)
+}
+
+/// The windows with an AddTab call that has not ended (the exit path runs them itself).
+pub fn queued_add_tabs() -> Vec<isize> {
+    lock(&TAB_ADD_QUEUED).clone()
+}
+
+/// True if a taskbar call of this window can still change its button: started, or an AddTab queued.
+pub fn tab_pending(h: isize) -> bool {
+    tab_in_flight(h) || add_tab_queued(h)
+}
+
+/// True if a call of this window is not finished: a cloak call has started, or a taskbar call is pending.
 pub fn unfinished(h: isize) -> bool {
-    in_flight(h) || tab_in_flight(h)
+    in_flight(h) || tab_pending(h)
 }
 
 /// The exit path starts: the worker thread starts no new job. A job that has started can still end later.
@@ -83,9 +102,15 @@ pub fn take_recovered() -> bool {
     RECOVERED.swap(false, Ordering::SeqCst)
 }
 
+/// Same, for the failure counter of the cloak backend.
+pub fn take_recovered_for_cloak() -> bool {
+    RECOVERED_CLOAK.swap(false, Ordering::SeqCst)
+}
+
 fn note_success() {
     if WAS_BUSY.swap(false, Ordering::SeqCst) {
         RECOVERED.store(true, Ordering::SeqCst);
+        RECOVERED_CLOAK.store(true, Ordering::SeqCst);
     }
 }
 static BAD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
@@ -147,7 +172,9 @@ pub fn cloak(h: isize, cloak: bool) -> Result<(), CloakError> {
     }
     let (reply, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    if !send(Job::Cloak { h, cloak, cancel: cancel.clone(), reply }) {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(HWND(h as *mut std::ffi::c_void), Some(&mut pid)) };
+    if !send(Job::Cloak { h, pid, cloak, cancel: cancel.clone(), reply }) {
         return Err(CloakError::Connect("cannot start the shell thread".to_string()));
     }
     match rx.recv_timeout(Duration::from_millis(CALL_TIMEOUT_MS)) {
@@ -185,7 +212,16 @@ pub fn on_current_desktop(h: isize) -> bool {
 
 /// Queue the removal (`add` false) or the return (`add` true) of the taskbar button. It does not wait.
 pub fn tab(h: isize, add: bool) {
-    let _ = send(Job::Tab { h, add });
+    if add {
+        let mut q = lock(&TAB_ADD_QUEUED);
+        if !q.contains(&h) {
+            q.push(h);
+        }
+    }
+    if !send(Job::Tab { h, add }) && add {
+        lock(&TAB_ADD_QUEUED).retain(|&w| w != h);
+        crate::win::on_tab_add_failed(h);
+    }
 }
 
 /// The shell restarted: make new objects on the next call.
@@ -260,15 +296,18 @@ fn worker(rx: Receiver<Job>) {
     }
     let mut st = State { backend: None, tabs: None, vdm: None };
     while let Ok(job) = rx.recv() {
-        if CLOSED.load(Ordering::SeqCst) {
-            continue; // the exit path runs: start nothing new
+        // After `close` the worker starts nothing new. A skipped AddTab stays in TAB_ADD_QUEUED.
+        if CLOSED.load(Ordering::SeqCst) && !matches!(job, Job::Cloak { .. }) {
+            continue;
         }
         match job {
-            Job::Cloak { h, cloak, cancel, reply } => {
-                if cancel.load(Ordering::SeqCst) {
-                    continue; // the caller gave up before the call started
-                }
+            Job::Cloak { h, pid, cloak, cancel, reply } => {
+                // In flight from the moment the job is taken, also if it is skipped.
                 lock(&IN_FLIGHT).push(h);
+                if cancel.load(Ordering::SeqCst) || CLOSED.load(Ordering::SeqCst) {
+                    lock(&IN_FLIGHT).retain(|&w| w != h);
+                    continue; // the caller gave up, or the exit path runs: the call does not start
+                }
                 let r = st.cloak(h, cloak);
                 lock(&IN_FLIGHT).retain(|&w| w != h);
                 if r.is_ok() {
@@ -277,10 +316,9 @@ fn worker(rx: Receiver<Job>) {
                 let delivered = reply.send(r).is_ok();
                 // The caller gave up while the call ran: the main thread must look at the window.
                 if !delivered || cancel.load(Ordering::SeqCst) {
-                    crate::win::on_late_shell_call(h, cloak);
+                    crate::win::on_late_shell_call(h, pid, cloak);
                 }
-            }
-            Job::Probe { reply } => {
+            }            Job::Probe { reply } => {
                 let _ = reply.send(st.backend().map(|_| ()));
             }
             Job::Desktop { h, reply } => {
@@ -292,6 +330,9 @@ fn worker(rx: Receiver<Job>) {
                 lock(&TAB_FLIGHT).push(h);
                 let ok = st.tab(h, add);
                 lock(&TAB_FLIGHT).retain(|&w| w != h);
+                if add {
+                    lock(&TAB_ADD_QUEUED).retain(|&w| w != h);
+                }
                 if ok {
                     note_success();
                 } else if add {
