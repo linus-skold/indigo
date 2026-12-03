@@ -64,6 +64,10 @@ pub struct HiddenEntry {
     pub pid: u32,
     #[serde(default)]
     pub method: Method,
+    /// indi removed the taskbar button of the window (ITaskbarList::DeleteTab). It must add it again.
+    /// An old file has no such field: it counts as false.
+    #[serde(default)]
+    pub tab_removed: bool,
 }
 
 fn hidden_path() -> PathBuf {
@@ -96,6 +100,7 @@ pub fn merge_entries(
     old: &[HiddenEntry],
     pid_of: impl Fn(isize) -> u32,
     method_of: impl Fn(isize) -> Option<Method>,
+    tab_of: impl Fn(isize) -> bool,
 ) -> Vec<HiddenEntry> {
     let mut all = list.to_vec();
     for p in pending {
@@ -111,7 +116,8 @@ pub fn merge_entries(
             } else {
                 method_of(h).or(prev.map(|e| e.method)).unwrap_or(Method::Hide)
             };
-            HiddenEntry { hwnd: h, pid: prev.map_or_else(|| pid_of(h), |e| e.pid), method }
+            let tab_removed = tab_of(h) || prev.is_some_and(|e| e.tab_removed);
+            HiddenEntry { hwnd: h, pid: prev.map_or_else(|| pid_of(h), |e| e.pid), method, tab_removed }
         })
         .collect()
 }
@@ -137,13 +143,14 @@ mod tests {
 
     #[test]
     fn merge_keeps_pending_and_first_pid() {
-        let old = [HiddenEntry { hwnd: 1, pid: 10, method: Method::Cloak }];
-        let v = merge_entries(&[1, 2], &[3, 2], &old, |h| h as u32 + 100, |_| Some(Method::Hide));
+        let old = [HiddenEntry { hwnd: 1, pid: 10, method: Method::Cloak, tab_removed: true }];
+        let v = merge_entries(&[1, 2], &[3, 2], &old, |h| h as u32 + 100, |_| Some(Method::Hide), |h| h == 2);
         assert_eq!(v.len(), 3);
-        assert_eq!(v[0], HiddenEntry { hwnd: 1, pid: 10, method: Method::Hide });
+        // The tab flag of an old entry is kept.
+        assert_eq!(v[0], HiddenEntry { hwnd: 1, pid: 10, method: Method::Hide, tab_removed: true });
         // 2 is hidden and pending: it counts as cloak.
-        assert_eq!(v[1], HiddenEntry { hwnd: 2, pid: 102, method: Method::Cloak });
-        assert_eq!(v[2], HiddenEntry { hwnd: 3, pid: 103, method: Method::Cloak });
+        assert_eq!(v[1], HiddenEntry { hwnd: 2, pid: 102, method: Method::Cloak, tab_removed: true });
+        assert_eq!(v[2], HiddenEntry { hwnd: 3, pid: 103, method: Method::Cloak, tab_removed: false });
     }
 
     #[test]
@@ -160,12 +167,12 @@ mod tests {
     #[test]
     fn old_file_without_method_means_hide() {
         let v: Vec<HiddenEntry> = serde_json::from_str(r#"[{"hwnd":5,"pid":7}]"#).unwrap();
-        assert_eq!(v, vec![HiddenEntry { hwnd: 5, pid: 7, method: Method::Hide }]);
+        assert_eq!(v, vec![HiddenEntry { hwnd: 5, pid: 7, method: Method::Hide, tab_removed: false }]);
     }
 
     #[test]
     fn method_round_trips() {
-        let e = HiddenEntry { hwnd: 1, pid: 2, method: Method::Cloak };
+        let e = HiddenEntry { hwnd: 1, pid: 2, method: Method::Cloak, tab_removed: true };
         let s = serde_json::to_string(&[e]).unwrap();
         assert!(s.contains("\"cloak\""));
         assert_eq!(serde_json::from_str::<Vec<HiddenEntry>>(&s).unwrap(), vec![e]);

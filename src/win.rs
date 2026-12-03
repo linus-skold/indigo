@@ -104,6 +104,9 @@ static METHODS: Mutex<Vec<(Hwnd, Method)>> = Mutex::new(Vec::new());
 /// Windows that must be uncloaked but are not (the uncloak failed, or the window is on
 /// another native desktop). They stay in hidden.json and in the mirror. A timer retries them.
 static PENDING: Mutex<Vec<Hwnd>> = Mutex::new(Vec::new());
+/// Windows whose taskbar button indi removed (DeleteTab), or is about to remove. Every restore
+/// path must add the button again (AddTab).
+static TABS: Mutex<Vec<Hwnd>> = Mutex::new(Vec::new());
 /// False if the cloak backend does not work. Then all hides use SWP_HIDEWINDOW.
 static CLOAK_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Number of connection failures in a row (per-window failures do not count).
@@ -116,14 +119,16 @@ thread_local! {
     /// Exit paths do not use it. They make a new backend.
     static BACKEND: RefCell<Option<Backend>> = const { RefCell::new(None) };
     static VDM: RefCell<Option<IVirtualDesktopManager>> = const { RefCell::new(None) };
+    /// The taskbar list of the main thread.
+    static TASKBAR: RefCell<Option<ITaskbarList>> = const { RefCell::new(None) };
 }
 
 /// Where an uncloak call goes.
 enum Src<'a> {
     /// The backend of this thread.
     Shared,
-    /// A new backend that the caller made (None: it could not connect).
-    Fresh(Option<&'a Backend>),
+    /// New objects that the caller made (None: it could not connect).
+    Fresh(Option<&'a Backend>, Option<&'a ITaskbarList>),
 }
 
 fn lock_hidden() -> std::sync::MutexGuard<'static, Vec<HiddenEntry>> {
@@ -132,6 +137,55 @@ fn lock_hidden() -> std::sync::MutexGuard<'static, Vec<HiddenEntry>> {
 
 fn lock_methods() -> std::sync::MutexGuard<'static, Vec<(Hwnd, Method)>> {
     METHODS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_tabs() -> std::sync::MutexGuard<'static, Vec<Hwnd>> {
+    TABS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn has_tab(h: Hwnd) -> bool {
+    lock_tabs().contains(&h)
+}
+
+fn set_tab(h: Hwnd) {
+    let mut t = lock_tabs();
+    if !t.contains(&h) {
+        t.push(h);
+    }
+}
+
+/// Remove or add the taskbar button of a window with the taskbar list of this thread.
+/// The list is made on first use. After an error, it is made again once.
+fn tab_call(h: Hwnd, add: bool) -> bool {
+    let call = |l: &ITaskbarList| unsafe { if add { l.AddTab(hw(h)) } else { l.DeleteTab(hw(h)) } };
+    TASKBAR
+        .try_with(|t| {
+            let Ok(mut t) = t.try_borrow_mut() else { return false };
+            for attempt in 0..2 {
+                if t.is_none() {
+                    *t = hide::new_taskbar_list().ok();
+                }
+                match t.as_ref().map(call) {
+                    Some(Ok(())) => return true,
+                    _ => {
+                        if attempt == 0 {
+                            *t = None;
+                        }
+                    }
+                }
+            }
+            false
+        })
+        .unwrap_or(false)
+}
+
+/// The shell restarted: the taskbar forgot its buttons. Make a new list.
+fn reset_taskbar() {
+    let _ = TASKBAR.try_with(|t| {
+        if let Ok(mut t) = t.try_borrow_mut() {
+            *t = None;
+        }
+    });
 }
 
 fn lock_pending() -> std::sync::MutexGuard<'static, Vec<Hwnd>> {
@@ -228,9 +282,10 @@ fn on_current_desktop(h: Hwnd) -> bool {
 fn sync_hidden(list: &[Hwnd]) {
     let old = lock_hidden().clone();
     let pending = lock_pending().clone();
-    let entries = util::merge_entries(list, &pending, &old, |h| pid_of(hw(h)), method_of);
+    let entries = util::merge_entries(list, &pending, &old, |h| pid_of(hw(h)), method_of, has_tab);
     util::save_hidden(&entries);
     lock_methods().retain(|(h, _)| entries.iter().any(|e| e.hwnd == *h));
+    lock_tabs().retain(|h| entries.iter().any(|e| e.hwnd == *h));
     *lock_hidden() = entries;
 }
 
@@ -290,7 +345,7 @@ fn swp(h: Hwnd, visible: bool) {
 /// Undo a hide that used `method`. Returns true if the window is not cloaked after the call.
 /// A cloaked window is always uncloaked, also when `method` is Hide: a cloak call that
 /// reported a failure can still have cloaked the window.
-fn show_with(h: Hwnd, method: Method, src: Src) -> bool {
+fn show_with(h: Hwnd, method: Method, src: Src, tab: bool) -> bool {
     if !alive(h) {
         return true;
     }
@@ -299,8 +354,8 @@ fn show_with(h: Hwnd, method: Method, src: Src) -> bool {
         // The call goes to the shell, not to the app. A hung app does not block it.
         let (ok, err) = hide::uncloak_and_verify(w, || match src {
             Src::Shared => cloak_call(h, false),
-            Src::Fresh(Some(b)) => b.set_cloak(w, false),
-            Src::Fresh(None) => Err(CloakError::Connect("no backend".to_string())),
+            Src::Fresh(Some(b), _) => b.set_cloak(w, false),
+            Src::Fresh(None, _) => Err(CloakError::Connect("no backend".to_string())),
         });
         if !ok {
             log::error!("window {h:#x} is still cloaked: {}", err.map_or_else(|| "no error".to_string(), |e| e.to_string()));
@@ -315,11 +370,30 @@ fn show_with(h: Hwnd, method: Method, src: Src) -> bool {
         m.retain(|_, t| t.elapsed() < SHOW_GRACE);
         m.insert(h, Instant::now());
     });
-    !hide::still_cloaked(w)
+    // Give the taskbar button back. This is done on every path, also if the cloak failed:
+    // a window must not stay without a button.
+    let tab_ok = !tab
+        || match src {
+            Src::Shared => tab_call(h, true),
+            Src::Fresh(_, Some(l)) => unsafe { l.AddTab(w) }.is_ok(),
+            Src::Fresh(_, None) => false,
+        };
+    if !tab_ok {
+        log::error!("cannot add the taskbar button of window {h:#x}");
+    }
+    !hide::still_cloaked(w) && tab_ok
 }
 
 /// Hide a window with the method that is recorded for it. A failed cloak falls back to SWP.
+/// Hide a window, then remove its taskbar button.
 fn hide_window(h: Hwnd) {
+    hide_window_inner(h);
+    if alive(h) && has_tab(h) && !tab_call(h, false) {
+        log::warn!("cannot remove the taskbar button of window {h:#x}");
+    }
+}
+
+fn hide_window_inner(h: Hwnd) {
     if !alive(h) {
         return;
     }
@@ -359,7 +433,7 @@ fn show_window(h: Hwnd) {
         log::info!("window {h:#x} is on another native desktop: uncloak later");
         add_pending(h);
         arm_retry();
-    } else if show_with(h, method, Src::Shared) {
+    } else if show_with(h, method, Src::Shared, has_tab(h)) {
         remove_pending(h);
     } else {
         add_pending(h);
@@ -374,19 +448,23 @@ pub fn restore_all_hidden() {
     // First remove every animation overlay. A overlay must never cover the restored windows.
     anim::destroy_all();
     let list = std::mem::take(&mut *lock_hidden());
+    // New objects, never the ones of the main thread (it can be inside a COM call).
     let fresh = Backend::new().ok();
+    let tabs = hide::new_taskbar_list().ok();
     let mut failed: Vec<HiddenEntry> = Vec::new();
     for e in list.iter().filter(|e| same_window(e)) {
-        if !show_with(e.hwnd, e.method, Src::Fresh(fresh.as_ref())) {
+        if !show_with(e.hwnd, e.method, Src::Fresh(fresh.as_ref(), tabs.as_ref()), e.tab_removed) {
             failed.push(*e);
         }
     }
     if !failed.is_empty() {
-        // One more pass with another new connection.
+        // One more pass with other new objects.
         let again = Backend::new().ok();
-        failed.retain(|e| !show_with(e.hwnd, e.method, Src::Fresh(again.as_ref())));
+        let tabs2 = hide::new_taskbar_list().ok();
+        failed.retain(|e| !show_with(e.hwnd, e.method, Src::Fresh(again.as_ref(), tabs2.as_ref()), e.tab_removed));
     }
     lock_methods().clear();
+    lock_tabs().clear();
     lock_pending().clear();
     util::save_hidden(&failed);
     *lock_hidden() = failed;
@@ -396,11 +474,12 @@ pub fn restore_all_hidden() {
 /// stays in the file and becomes pending.
 fn recover_from_file() {
     let fresh = Backend::new().ok();
+    let tabs = hide::new_taskbar_list().ok();
     let mut failed: Vec<HiddenEntry> = Vec::new();
     for e in util::load_hidden() {
         if same_window(&e) {
-            log::info!("recover window {:#x} ({:?})", e.hwnd, e.method);
-            if !show_with(e.hwnd, e.method, Src::Fresh(fresh.as_ref())) {
+            log::info!("recover window {:#x} ({:?}, tab removed: {})", e.hwnd, e.method, e.tab_removed);
+            if !show_with(e.hwnd, e.method, Src::Fresh(fresh.as_ref(), tabs.as_ref()), e.tab_removed) {
                 failed.push(e);
             }
         }
@@ -568,10 +647,12 @@ impl App {
         }
         // Record the method before the first save, so the file says how to undo each hide.
         for a in &actions {
-            if let Action::Hide(h) = a
-                && method_of(*h).is_none()
-            {
-                set_method(*h, preferred_method());
+            if let Action::Hide(h) = a {
+                if method_of(*h).is_none() {
+                    set_method(*h, preferred_method());
+                }
+                // The list says that the taskbar button may be gone, before it is removed.
+                set_tab(*h);
             }
         }
         let mut both = before;
@@ -642,7 +723,7 @@ impl App {
             if !alive(h) || entry.is_none_or(|e| !same_window(e)) || self.model.is_hidden(h) {
                 // Dead, a reused HWND, or hidden again by the model: not pending any more.
                 remove_pending(h);
-            } else if on_current_desktop(h) && show_with(h, Method::Cloak, Src::Shared) {
+            } else if on_current_desktop(h) && show_with(h, Method::Cloak, Src::Shared, entry.is_some_and(|e| e.tab_removed)) {
                 log::info!("window {h:#x} uncloaked on retry");
                 remove_pending(h);
             }
@@ -650,6 +731,15 @@ impl App {
         sync_hidden(&self.model.hidden_windows());
         if !lock_pending().is_empty() {
             arm_retry();
+        }
+    }
+
+    /// After a restart of the shell: remove the taskbar buttons of the hidden windows again.
+    fn delete_tabs_again(&mut self) {
+        for h in self.model.hidden_windows() {
+            if alive(h) && has_tab(h) && !tab_call(h, false) {
+                log::warn!("cannot remove the taskbar button of window {h:#x}");
+            }
         }
     }
 
@@ -1074,6 +1164,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 add_tray(hwnd);
                 // The shell restarted: make a new connection and retry the pending uncloaks.
                 reset_backend();
+                // The taskbar forgot its buttons: remove them again for the windows that are hidden.
+                reset_taskbar();
+                with_app(|app| app.delete_tabs_again());
                 arm_retry();
                 LRESULT(0)
             }

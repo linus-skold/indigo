@@ -15,6 +15,13 @@ indi emulates workspaces:
 - New windows go to the active workspace of the monitor where they appear.
 - If you drag a window to another monitor, it joins the active workspace of that monitor.
 
+## Taskbar buttons
+
+- A window that indi hides loses its taskbar button, so the taskbar shows only the windows of the active workspaces. indi uses the documented `ITaskbarList::DeleteTab` for this, and `AddTab` when the window is shown again.
+- `hidden.json` records for each window if the button was removed (`tab_removed`; an old file without the field counts as false). Every restore path adds the button again: exit, panic hook, `WM_ENDSESSION`, crash recovery, a give-up, and the retry of a pending window. The exit paths use their own `ITaskbarList` object, not the one of the main thread.
+- If the shell restarts (`TaskbarCreated`), the taskbar forgets its buttons. indi then removes the buttons of the windows that are still hidden again.
+- Because the button is gone, you cannot switch to a hidden window with a click on the taskbar any more. The Alt+Tab path stays as it was. Whether a cloaked window shows in Alt+Tab is not tested (see the limitations).
+
 ## Dynamic workspaces
 
 - Each monitor starts with one workspace. A new monitor (display change) also gets one.
@@ -29,14 +36,14 @@ indi emulates workspaces:
 
 | Method | How | Effect |
 |---|---|---|
-| Cloak (default) | The shell COM interface `IApplicationView::SetCloak` | Instant. No hide or show animation. The window keeps its taskbar button. |
-| Hide (fallback) | `SetWindowPos(SWP_HIDEWINDOW)` | The DWM plays a hide and show animation. The taskbar button goes away. |
+| Cloak (default) | The shell COM interface `IApplicationView::SetCloak` | Instant. No hide or show animation. The taskbar button is removed separately (see "Taskbar buttons"). |
+| Hide (fallback) | `SetWindowPos(SWP_HIDEWINDOW)` | The DWM plays a hide and show animation. The taskbar button goes away by itself. |
 
 - At start, indi connects to the shell (`CLSID_ImmersiveShell`, `IApplicationViewCollection`, `IApplicationView`). If this works, indi cloaks. If not, indi hides.
 - If a cloak call fails for one window, indi hides that window with the fallback. After 3 failures in a row, indi uses the fallback for all windows.
 - indi records the method of each hidden window in `hidden.json`. Exit and crash recovery undo the same method. A file without a method field means "hide".
 - Set the environment variable `INDI_NO_CLOAK` to force the fallback.
-- A cloaked window keeps its taskbar button. If you click it, or pick it with Alt+Tab, indi switches the monitor of that window to its workspace. indi does this only if the user gave input in the last 500 ms, and at most once for each monitor in one second. If an app activates its own hidden window, indi does not switch. It moves the focus to a visible window or to the desktop.
+- If you pick a hidden window with Alt+Tab (if it shows there), indi switches the monitor of that window to its workspace. indi does this only if the user gave input in the last 500 ms, and at most once for each monitor in one second. If an app activates its own hidden window, indi does not switch. It moves the focus to a visible window or to the desktop.
 - indi checks the real state (`DWMWA_CLOAKED`) after each uncloak. If a window stays cloaked, or if it is on another native virtual desktop (`IVirtualDesktopManager`), it becomes "pending". It stays in `hidden.json`, and indi tries again every second and when the shell restarts. At exit, a window that stays cloaked stays in `hidden.json`, and the next start tries again.
 - The exit, panic and `WM_ENDSESSION` paths make their own connection to the shell. They do not use the connection of the main thread.
 - A cloak call goes to the shell, not to the app. A hung app does not block it. `indi.exe --selftest` shows this: a window of a hung thread cloaks in about 3 ms.
@@ -118,13 +125,14 @@ The binary is `target\release\indi.exe`.
 - Animation: input is not blocked. Clicks and keys go to the windows under the overlay during the slide.
 - Animation: protected content (some video) can look black in a snapshot. Rotated monitors do not animate. The capture is lost on the secure desktop (UAC), and indi then uses the instant switch.
 - Animation: there is no trackpad gesture yet. The slide runs from a hotkey only.
+- Taskbar buttons: `ITaskbarList` cannot tell if a button is there. The result of `DeleteTab` and `AddTab` is only checked by the return value (the self-test does this on a window that indi creates). The visual result is not tested. The buttons of windows that other programs hide or show can differ from indi's record.
+- Alt+Tab: it is not known (not tested) if a window that indi cloaked shows in Alt+Tab. indi does not change the Alt+Tab behavior.
 - Animation: the first stall of the compositor right after a switch can still delay the start of the slide. indi waits for the stall to end before the slide starts. This is not yet measured on all systems.
 
 - Some Intel graphics drivers use Ctrl+Alt+arrows for screen rotation. Then indi cannot register the prev/next hotkeys. indi logs this and continues. Other apps can also use Ctrl+Alt+Shift+arrows. If the registration fails, indi logs it and continues.
 - The workspace numbers can change when a workspace is removed or added in front. The state of the workspaces is not saved.
 - The first slide into a new workspace shows a dark background for a moment, because there is no snapshot of it.
 - A non-elevated indi cannot hide elevated windows. indi logs a warning. After 3 tries in 5 seconds, indi stops to hide that window and leaves it visible.
-- With the fallback method, a hidden window leaves the taskbar. With the cloak method, the taskbar button stays.
 - After a switch to an empty workspace, indi moves the focus to the desktop, because a cloaked window can keep the keyboard focus.
 - Some apps show themselves again. indi hides them again (up to 3 tries in 5 seconds), but a window can flicker.
 - indi skips windows that other programs cloaked, for example on other native virtual desktops. It does not skip windows that indi cloaked.

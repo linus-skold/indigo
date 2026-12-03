@@ -11,6 +11,8 @@ use std::ptr::null_mut;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
+use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::core::{GUID, IUnknown, Interface};
 
 /// CLSID_ImmersiveShell.
@@ -128,6 +130,17 @@ impl Backend {
             }
             Err(CloakError::Window("no IApplicationView IID matches".to_string()))
         }
+    }
+}
+
+/// A new ITaskbarList (documented COM). Make it on the thread that uses it.
+pub fn new_taskbar_list() -> Result<ITaskbarList, String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let list: ITaskbarList = CoCreateInstance(&TaskbarList, None::<&IUnknown>, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("CoCreateInstance(TaskbarList): {e}"))?;
+        list.HrInit().map_err(|e| format!("ITaskbarList::HrInit: {e}"))?;
+        Ok(list)
     }
 }
 
@@ -302,6 +315,45 @@ pub fn selftest() -> (bool, String) {
             }
         }
         let _ = th.join();
+
+        // Taskbar button: DeleteTab and AddTab on a window that indi created. The result can only be
+        // checked by the HRESULT. ITaskbarList has no call that reads the state of a button.
+        match CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("indi selftest tab window"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            120,
+            120,
+            200,
+            100,
+            None,
+            None,
+            None,
+            None,
+        ) {
+            Ok(tw) => {
+                for (label, list) in [("shared", new_taskbar_list()), ("fresh", new_taskbar_list())] {
+                    match list {
+                        Ok(l) => {
+                            let d = l.DeleteTab(tw);
+                            let a = l.AddTab(tw);
+                            say(format!("taskbar ({label}): DeleteTab={d:?} AddTab={a:?} (state not readable)"));
+                            ok &= d.is_ok() && a.is_ok();
+                        }
+                        Err(e) => {
+                            say(format!("FAIL: taskbar list ({label}): {e}"));
+                            ok = false;
+                        }
+                    }
+                }
+                let _ = DestroyWindow(tw);
+            }
+            Err(e) => {
+                say(format!("FAIL: cannot create the taskbar test window: {e}"));
+                ok = false;
+            }
+        }
         say(format!("selftest {}", if ok { "PASS" } else { "FAIL" }));
         (ok, out)
     }
