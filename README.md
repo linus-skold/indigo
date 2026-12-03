@@ -106,6 +106,14 @@ The tray menu shows each monitor and its active workspace. Use "Exit" to stop in
 - Only one instance runs. The log is `%LOCALAPPDATA%\indi\indi.log`.
 - If a monitor is removed, indi shows the hidden windows of that monitor.
 
+## A hung explorer
+
+The cloak calls, `DeleteTab`, `AddTab` and the desktop check are COM calls to explorer. A hung explorer can block such a call without a time limit (this is not tested, it follows from how COM works). indi protects itself:
+
+- In normal operation, all these calls run on one separate thread. The main thread waits at most 0.4 s for a cloak, uncloak or desktop answer. After a timeout, the shell counts as busy for 5 s, and calls fail at once. A failed hide falls back to `SWP_HIDEWINDOW`. A failed uncloak makes the window pending. The taskbar button calls are only queued: nobody waits for them.
+- The exit paths (tray Exit, `WM_ENDSESSION`, panic, console handler) and the crash recovery first show every window with `SWP_SHOWWINDOW`, with no COM. Then a helper thread does the uncloak and the `AddTab` with its own objects, and the exit path waits at most 2 s for it. An entry that failed or did not finish in time stays in `hidden.json`. A COM object is made only if an entry needs it.
+- A pending window is tried again with a back-off per window (1 s, 2 s, 4 s ... 60 s). The first failure is logged, then at most one line a minute for each window. `hidden.json` is written only when the list changes. A shell restart resets the back-off.
+
 ## Build and test
 
 ```

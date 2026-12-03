@@ -362,6 +362,10 @@ impl Model {
         let (mi, si, _) = self.locate(hwnd)?;
         let m = &self.monitors[mi];
         let target = si as i64 + i64::from(delta.signum());
+        // A window that is alone on an edge workspace: a new workspace would only replace the old one.
+        if (target < 0 || target >= m.spaces.len() as i64) && m.spaces[si].windows.len() == 1 {
+            return None;
+        }
         let to = if target < 0 || target >= m.spaces.len() as i64 {
             self.next_workspace_id()
         } else {
@@ -380,6 +384,10 @@ impl Model {
             return Vec::new();
         };
         if delta == 0 {
+            return Vec::new();
+        }
+        // A window that is alone on an edge workspace: nothing to do (see `neighbor_plan`).
+        if self.neighbor_plan(hwnd, delta).is_none() {
             return Vec::new();
         }
         let target = if delta < 0 {
@@ -430,6 +438,13 @@ impl Model {
         self.hidden.clear();
         v.into_iter().map(Action::Show).collect()
     }
+}
+
+/// Number (1-based) of the neighbor workspace of `active` (1-based) in a list of `count`
+/// workspaces, or None at an end. There is no wrap.
+pub fn neighbor_number(active: usize, count: usize, delta: i32) -> Option<usize> {
+    let n = active as i64 + i64::from(delta.signum());
+    (n >= 1 && n <= count as i64 && delta != 0).then_some(n as usize)
 }
 
 #[cfg(test)]
@@ -720,14 +735,58 @@ mod tests {
     }
 
     #[test]
+    fn neighbor_number_does_not_wrap() {
+        assert_eq!(neighbor_number(1, 3, 1), Some(2));
+        assert_eq!(neighbor_number(3, 3, -1), Some(2));
+        assert_eq!(neighbor_number(3, 3, 1), None);
+        assert_eq!(neighbor_number(1, 3, -1), None);
+        assert_eq!(neighbor_number(1, 1, 1), None);
+        assert_eq!(neighbor_number(1, 3, 0), None);
+    }
+
+    #[test]
+    fn dead_window_alone_on_the_next_workspace_then_next() {
+        // The only window of workspace 2 died. Next must not go to a workspace that is gone.
+        let mut m = layout_a(&[&[1], &[2]]);
+        let count_before = m.workspace_count("A");
+        assert_eq!(neighbor_number(1, count_before, 1), Some(2)); // a stale read would go there
+        assert_eq!(m.prune(|w| w != 2), vec![2]);
+        let count = m.workspace_count("A");
+        assert_eq!(count, 1);
+        assert_eq!(neighbor_number(m.active("A").unwrap(), count, 1), None);
+        assert!(m.switch("A", 2, &up).is_empty());
+    }
+
+    #[test]
+    fn a_window_alone_on_an_edge_workspace_does_not_move() {
+        let mut m = two();
+        m.assign(1, "A");
+        // Alone on the only workspace: both directions are no-ops, and there is no plan.
+        assert_eq!(m.neighbor_plan(1, 1), None);
+        assert_eq!(m.neighbor_plan(1, -1), None);
+        assert!(m.move_to_neighbor(1, 1, &up).is_empty());
+        assert!(m.move_to_neighbor(1, -1, &up).is_empty());
+        assert_eq!(m.workspace_count("A"), 1);
+        assert_eq!(m.workspace_id_of(1), Some(1));
+        // With a second window on the workspace, the move makes a new one.
+        m.assign(2, "A");
+        assert!(m.neighbor_plan(1, 1).is_some());
+    }
+
+    #[test]
     fn workspace_ids_are_stable_and_never_reused() {
         let mut m = two();
         m.assign(1, "A");
+        m.assign(2, "A");
         let first = m.active_id("A").unwrap();
-        m.move_to_neighbor(1, 1, &up); // new workspace, the first one is empty and removed
+        m.move_to_neighbor(2, 1, &up); // a new workspace; window 1 stays on the first one
         let second = m.active_id("A").unwrap();
         assert_ne!(first, second);
+        assert_eq!(m.workspace_count("A"), 2);
+        // Window 1 closes: the first workspace is empty and not active, so it is removed.
+        m.remove(1);
         assert_eq!(m.workspace_count("A"), 1);
+        assert_eq!(m.active_id("A"), Some(second));
         assert!(m.next_workspace_id() > second);
         assert!(m.take_removed().iter().any(|(mon, id)| mon == "A" && *id == first));
     }

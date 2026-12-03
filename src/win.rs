@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -17,12 +16,13 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, IUnknown, PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 use crate::anim::{self, Animator, Geo};
 use crate::hide::{self, Backend, CloakError};
-use crate::model::{Action, Hwnd, Model};
+use crate::model::{self, Action, Hwnd, Model};
 use crate::overlay::Overlay;
+use crate::shell;
 use crate::util::{self, HiddenEntry, Method};
 
 // ---- Hotkey configuration (all hotkeys are defined here) ----
@@ -43,6 +43,8 @@ const NUMBER_KEYS: i32 = 9;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_APP_EVENT: u32 = WM_APP + 2;
+/// The shell thread asks the main thread to start the retry timer.
+const WM_RETRY_KICK: u32 = WM_APP + 3;
 const MENU_EXIT: usize = 1;
 const TIMER_VERIFY: usize = 1;
 const TIMER_RETRY: usize = 2;
@@ -64,6 +66,14 @@ thread_local! {
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Retry state of one pending window.
+struct Backoff {
+    next: Instant,
+    delay: Duration,
+    last_log: Option<Instant>,
+    touched: Instant,
+}
+
 struct App {
     model: Model,
     overlay: Overlay,
@@ -77,6 +87,8 @@ struct App {
     last_auto: HashMap<String, Instant>,
     /// The slide animation. None if INDI_NO_ANIM is set.
     anim: Option<Animator>,
+    /// Retry state of the pending windows.
+    backoff: HashMap<Hwnd, Backoff>,
 }
 
 fn hw(h: Hwnd) -> HWND {
@@ -114,18 +126,9 @@ static CLOAK_FAILS: AtomicU32 = AtomicU32::new(0);
 const MAX_CLOAK_FAILS: u32 = 3;
 const RETRY_MS: u32 = 1000;
 
-thread_local! {
-    /// The shell COM backend of the main thread (COM objects belong to one apartment).
-    /// Exit paths do not use it. They make a new backend.
-    static BACKEND: RefCell<Option<Backend>> = const { RefCell::new(None) };
-    static VDM: RefCell<Option<IVirtualDesktopManager>> = const { RefCell::new(None) };
-    /// The taskbar list of the main thread.
-    static TASKBAR: RefCell<Option<ITaskbarList>> = const { RefCell::new(None) };
-}
-
 /// Where an uncloak call goes.
 enum Src<'a> {
-    /// The backend of this thread.
+    /// The shell thread (normal operation, with time limits).
     Shared,
     /// New objects that the caller made (None: it could not connect).
     Fresh(Option<&'a Backend>, Option<&'a ITaskbarList>),
@@ -154,38 +157,30 @@ fn set_tab(h: Hwnd) {
     }
 }
 
-/// Remove or add the taskbar button of a window with the taskbar list of this thread.
-/// The list is made on first use. After an error, it is made again once.
-fn tab_call(h: Hwnd, add: bool) -> bool {
-    let call = |l: &ITaskbarList| unsafe { if add { l.AddTab(hw(h)) } else { l.DeleteTab(hw(h)) } };
-    TASKBAR
-        .try_with(|t| {
-            let Ok(mut t) = t.try_borrow_mut() else { return false };
-            for attempt in 0..2 {
-                if t.is_none() {
-                    *t = hide::new_taskbar_list().ok();
-                }
-                match t.as_ref().map(call) {
-                    Some(Ok(())) => return true,
-                    _ => {
-                        if attempt == 0 {
-                            *t = None;
-                        }
-                    }
-                }
-            }
-            false
-        })
-        .unwrap_or(false)
+/// Queue the removal or the return of a taskbar button (the shell thread does it; nobody waits).
+fn tab_call(h: Hwnd, add: bool) {
+    shell::tab(h, add);
 }
 
-/// The shell restarted: the taskbar forgot its buttons. Make a new list.
-fn reset_taskbar() {
-    let _ = TASKBAR.try_with(|t| {
-        if let Ok(mut t) = t.try_borrow_mut() {
-            *t = None;
+/// The shell thread could not add the taskbar button again. The window becomes pending: it stays
+/// in hidden.json, and the retry timer tries again.
+pub fn on_tab_add_failed(h: Hwnd) {
+    set_tab(h);
+    add_pending(h);
+    // Keep a record in the mirror and in the file (the window is not hidden any more).
+    {
+        let mut m = lock_hidden();
+        if !m.iter().any(|e| e.hwnd == h) {
+            m.push(HiddenEntry { hwnd: h, pid: pid_of(hw(h)), method: Method::Cloak, tab_removed: true });
+            util::save_hidden(&m);
         }
-    });
+    }
+    let main = MAIN_HWND.load(Ordering::SeqCst);
+    if main != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(hw(main)), WM_RETRY_KICK, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn lock_pending() -> std::sync::MutexGuard<'static, Vec<Hwnd>> {
@@ -219,62 +214,15 @@ fn set_method(h: Hwnd, m: Method) {
     }
 }
 
-/// Run `f` with the cloak backend of this thread. The backend is created on first use.
-fn with_backend<R>(f: impl FnOnce(&Backend) -> Result<R, CloakError>) -> Result<R, CloakError> {
-    BACKEND
-        .try_with(|b| {
-            let mut b = b
-                .try_borrow_mut()
-                .map_err(|_| CloakError::Window("backend is busy".to_string()))?;
-            if b.is_none() {
-                *b = Some(Backend::new()?);
-            }
-            match b.as_ref() {
-                Some(be) => f(be),
-                None => Err(CloakError::Connect("no backend".to_string())),
-            }
-        })
-        .unwrap_or_else(|_| Err(CloakError::Connect("thread state gone".to_string())))
-}
-
-fn reset_backend() {
-    let _ = BACKEND.try_with(|b| {
-        if let Ok(mut b) = b.try_borrow_mut() {
-            *b = None;
-        }
-    });
-}
-
-/// Cloak or uncloak. After a connection failure, one retry with a new connection to the shell
-/// (for example after an explorer restart).
+/// Cloak or uncloak through the shell thread (with a time limit).
 fn cloak_call(h: Hwnd, cloak: bool) -> Result<(), CloakError> {
-    match with_backend(|b| b.set_cloak(hw(h), cloak)) {
-        Ok(()) => Ok(()),
-        Err(CloakError::Connect(first)) => {
-            reset_backend();
-            with_backend(|b| b.set_cloak(hw(h), cloak)).map_err(|e| CloakError::Connect(format!("{first}; retry: {e}")))
-        }
-        Err(e) => Err(e),
-    }
+    shell::cloak(h, cloak)
 }
 
 /// True if the window is on the current native virtual desktop (documented
-/// IVirtualDesktopManager). If the check fails, the answer is true.
+/// IVirtualDesktopManager, asked on the shell thread). If the check fails, the answer is true.
 fn on_current_desktop(h: Hwnd) -> bool {
-    VDM.try_with(|v| {
-        let Ok(mut v) = v.try_borrow_mut() else { return true };
-        if v.is_none() {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                *v = CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None::<&IUnknown>, CLSCTX_ALL).ok();
-            }
-        }
-        match v.as_ref() {
-            Some(m) => unsafe { m.IsWindowOnCurrentVirtualDesktop(hw(h)) }.map(|b| b.as_bool()).unwrap_or(true),
-            None => true,
-        }
-    })
-    .unwrap_or(true)
+    shell::on_current_desktop(h)
 }
 
 /// Write the list of hidden windows (with PID and method) to the mirror and to hidden.json.
@@ -342,14 +290,16 @@ fn swp(h: Hwnd, visible: bool) {
     }
 }
 
-/// Undo a hide that used `method`. Returns true if the window is not cloaked after the call.
-/// A cloaked window is always uncloaked, also when `method` is Hide: a cloak call that
-/// reported a failure can still have cloaked the window.
-fn show_with(h: Hwnd, method: Method, src: Src, tab: bool) -> bool {
+/// Undo a hide that used `method`. It is Ok if the window is not cloaked after the call and the
+/// taskbar button is back (or queued). A cloaked window is always uncloaked, also when `method` is
+/// Hide: a cloak call that reported a failure can still have cloaked the window.
+/// It does not log: the caller decides (the retry must not fill the log).
+fn show_with(h: Hwnd, method: Method, src: Src, tab: bool) -> Result<(), String> {
     if !alive(h) {
-        return true;
+        return Ok(());
     }
     let w = hw(h);
+    let mut problem = None;
     if method == Method::Cloak || hide::still_cloaked(w) {
         // The call goes to the shell, not to the app. A hung app does not block it.
         let (ok, err) = hide::uncloak_and_verify(w, || match src {
@@ -358,7 +308,7 @@ fn show_with(h: Hwnd, method: Method, src: Src, tab: bool) -> bool {
             Src::Fresh(None, _) => Err(CloakError::Connect("no backend".to_string())),
         });
         if !ok {
-            log::error!("window {h:#x} is still cloaked: {}", err.map_or_else(|| "no error".to_string(), |e| e.to_string()));
+            problem = Some(format!("still cloaked: {}", err.map_or_else(|| "no error".to_string(), |e| e.to_string())));
         }
     }
     // The window can be hidden with SWP (method Hide, or a cloak that fell back).
@@ -371,25 +321,34 @@ fn show_with(h: Hwnd, method: Method, src: Src, tab: bool) -> bool {
         m.insert(h, Instant::now());
     });
     // Give the taskbar button back. This is done on every path, also if the cloak failed:
-    // a window must not stay without a button.
-    let tab_ok = !tab
-        || match src {
+    // a window must not stay without a button. In normal operation the shell thread does it
+    // (a failure makes the window pending). The exit paths wait for it on their helper thread.
+    if tab {
+        match src {
             Src::Shared => tab_call(h, true),
-            Src::Fresh(_, Some(l)) => unsafe { l.AddTab(w) }.is_ok(),
-            Src::Fresh(_, None) => false,
-        };
-    if !tab_ok {
-        log::error!("cannot add the taskbar button of window {h:#x}");
+            Src::Fresh(_, Some(l)) => {
+                if unsafe { l.AddTab(w) }.is_err() {
+                    problem.get_or_insert_with(|| "cannot add the taskbar button".to_string());
+                }
+            }
+            Src::Fresh(_, None) => {
+                problem.get_or_insert_with(|| "no taskbar list".to_string());
+            }
+        }
     }
-    !hide::still_cloaked(w) && tab_ok
+    if hide::still_cloaked(w) && problem.is_none() {
+        problem = Some("still cloaked".to_string());
+    }
+    match problem {
+        None => Ok(()),
+        Some(p) => Err(p),
+    }
 }
-
-/// Hide a window with the method that is recorded for it. A failed cloak falls back to SWP.
 /// Hide a window, then remove its taskbar button.
 fn hide_window(h: Hwnd) {
     hide_window_inner(h);
-    if alive(h) && has_tab(h) && !tab_call(h, false) {
-        log::warn!("cannot remove the taskbar button of window {h:#x}");
+    if alive(h) && has_tab(h) {
+        tab_call(h, false);
     }
 }
 
@@ -433,36 +392,80 @@ fn show_window(h: Hwnd) {
         log::info!("window {h:#x} is on another native desktop: uncloak later");
         add_pending(h);
         arm_retry();
-    } else if show_with(h, method, Src::Shared, has_tab(h)) {
-        remove_pending(h);
-    } else {
+    } else if let Err(e) = show_with(h, method, Src::Shared, has_tab(h)) {
+        log::error!("window {h:#x} is not shown completely: {e}");
         add_pending(h);
         arm_retry();
+    } else {
+        remove_pending(h);
     }
 }
+/// Undo the hides of these entries (the exit paths and the crash recovery use it).
+/// Phase 1 needs no COM: every window gets an SWP show. A hung explorer cannot stop this.
+/// Phase 2 does the uncloak and the AddTab on a helper thread with its own COM objects. It gets
+/// `budget` in total. An entry that failed or did not finish in time is returned: the caller
+/// keeps it in hidden.json. A COM object is made only if an entry needs it.
+fn restore_entries(entries: Vec<HiddenEntry>, budget: Duration) -> Vec<HiddenEntry> {
+    for e in &entries {
+        if alive(e.hwnd) {
+            swp(e.hwnd, true);
+        }
+    }
+    let need: Vec<HiddenEntry> = entries
+        .into_iter()
+        .filter(|e| alive(e.hwnd) && (e.method == Method::Cloak || e.tab_removed || hide::still_cloaked(hw(e.hwnd))))
+        .collect();
+    if need.is_empty() {
+        return Vec::new();
+    }
+    let results: std::sync::Arc<Mutex<Vec<Hwnd>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (list, done) = (need.clone(), results.clone());
+    let spawned = std::thread::Builder::new().name("indi-restore".to_string()).spawn(move || {
+        let mut backend: Option<Backend> = None;
+        let mut backend_tried = false;
+        let mut tabs: Option<ITaskbarList> = None;
+        let mut tabs_tried = false;
+        for e in list {
+            if (e.method == Method::Cloak || hide::still_cloaked(hw(e.hwnd))) && !backend_tried {
+                backend_tried = true;
+                backend = Backend::new().ok();
+            }
+            if e.tab_removed && !tabs_tried {
+                tabs_tried = true;
+                tabs = hide::new_taskbar_list().ok();
+            }
+            if show_with(e.hwnd, e.method, Src::Fresh(backend.as_ref(), tabs.as_ref()), e.tab_removed).is_ok() {
+                done.lock().unwrap_or_else(|x| x.into_inner()).push(e.hwnd);
+            }
+            let _ = tx.send(());
+        }
+    });
+    if spawned.is_ok() {
+        let deadline = Instant::now() + budget;
+        while results.lock().unwrap_or_else(|x| x.into_inner()).len() < need.len() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || rx.recv_timeout(left).is_err() {
+                break;
+            }
+        }
+    }
+    let ok = results.lock().unwrap_or_else(|x| x.into_inner()).clone();
+    need.into_iter().filter(|e| !ok.contains(&e.hwnd)).collect()
+}
 
-/// Show every window that the app hid. This needs no app state. It makes its own
-/// backend (it never uses the backend of the main thread, which can be in a COM call).
-/// Windows that stay cloaked remain in hidden.json.
+/// Time that the exit paths give to the uncloak and the AddTab calls.
+const RESTORE_BUDGET: Duration = Duration::from_secs(2);
+
+/// Show every window that the app hid. This needs no app state. It never uses the objects of
+/// the main thread (it can be inside a COM call), and it never waits longer than `RESTORE_BUDGET`.
+/// Windows that stay cloaked, or without a taskbar button, remain in hidden.json.
 pub fn restore_all_hidden() {
     // First remove every animation overlay. A overlay must never cover the restored windows.
     anim::destroy_all();
     let list = std::mem::take(&mut *lock_hidden());
-    // New objects, never the ones of the main thread (it can be inside a COM call).
-    let fresh = Backend::new().ok();
-    let tabs = hide::new_taskbar_list().ok();
-    let mut failed: Vec<HiddenEntry> = Vec::new();
-    for e in list.iter().filter(|e| same_window(e)) {
-        if !show_with(e.hwnd, e.method, Src::Fresh(fresh.as_ref(), tabs.as_ref()), e.tab_removed) {
-            failed.push(*e);
-        }
-    }
-    if !failed.is_empty() {
-        // One more pass with other new objects.
-        let again = Backend::new().ok();
-        let tabs2 = hide::new_taskbar_list().ok();
-        failed.retain(|e| !show_with(e.hwnd, e.method, Src::Fresh(again.as_ref(), tabs2.as_ref()), e.tab_removed));
-    }
+    let entries: Vec<HiddenEntry> = list.into_iter().filter(same_window).collect();
+    let failed = restore_entries(entries, RESTORE_BUDGET);
     lock_methods().clear();
     lock_tabs().clear();
     lock_pending().clear();
@@ -473,25 +476,19 @@ pub fn restore_all_hidden() {
 /// Crash recovery. Show windows that a dead instance left hidden. A window that stays cloaked
 /// stays in the file and becomes pending.
 fn recover_from_file() {
-    let fresh = Backend::new().ok();
-    let tabs = hide::new_taskbar_list().ok();
-    let mut failed: Vec<HiddenEntry> = Vec::new();
-    for e in util::load_hidden() {
-        if same_window(&e) {
-            log::info!("recover window {:#x} ({:?}, tab removed: {})", e.hwnd, e.method, e.tab_removed);
-            if !show_with(e.hwnd, e.method, Src::Fresh(fresh.as_ref(), tabs.as_ref()), e.tab_removed) {
-                failed.push(e);
-            }
-        }
+    let entries: Vec<HiddenEntry> = util::load_hidden().into_iter().filter(same_window).collect();
+    for e in &entries {
+        log::info!("recover window {:#x} ({:?}, tab removed: {})", e.hwnd, e.method, e.tab_removed);
     }
+    let failed = restore_entries(entries, RESTORE_BUDGET);
     util::save_hidden(&failed);
     if !failed.is_empty() {
+        log::error!("{} window(s) could not be restored completely: retry later", failed.len());
         lock_pending().extend(failed.iter().map(|e| e.hwnd));
         *lock_hidden() = failed;
         arm_retry();
     }
 }
-
 /// Start the one-shot timer that removes the animation overlays if the worker did not.
 fn arm_anim_backstop() {
     let main = MAIN_HWND.load(Ordering::SeqCst);
@@ -500,12 +497,16 @@ fn arm_anim_backstop() {
     }
 }
 
-/// Start the one-shot timer that retries the pending uncloaks.
-fn arm_retry() {
+/// Start the one-shot timer that retries the pending uncloaks (in `ms` milliseconds).
+fn arm_retry_in(ms: u32) {
     let main = MAIN_HWND.load(Ordering::SeqCst);
     if main != 0 {
-        unsafe { SetTimer(Some(hw(main)), TIMER_RETRY, RETRY_MS, None) };
+        unsafe { SetTimer(Some(hw(main)), TIMER_RETRY, ms, None) };
     }
+}
+
+fn arm_retry() {
+    arm_retry_in(RETRY_MS);
 }
 pub fn remove_tray() {
     let h = MAIN_HWND.load(Ordering::SeqCst);
@@ -711,38 +712,81 @@ impl App {
         self.apply(|_| vec![Action::Hide(id)]);
     }
 
-    /// Timer: try again to uncloak the pending windows (failed uncloak, other native desktop).
+    /// Timer: try again to uncloak the pending windows (failed uncloak, other native desktop,
+    /// missing taskbar button). Each window has its own back-off (1 s, 2 s, 4 s ... 60 s). A
+    /// failure is logged the first time and then at most once a minute. hidden.json is written only
+    /// when the list changes.
     fn retry_pending(&mut self) {
         let list: Vec<Hwnd> = lock_pending().clone();
-        if list.is_empty() {
-            return;
-        }
-        let mirror = lock_hidden().clone();
-        for h in list {
-            let entry = mirror.iter().find(|e| e.hwnd == h);
-            if !alive(h) || entry.is_none_or(|e| !same_window(e)) || self.model.is_hidden(h) {
-                // Dead, a reused HWND, or hidden again by the model: not pending any more.
-                remove_pending(h);
-            } else if on_current_desktop(h) && show_with(h, Method::Cloak, Src::Shared, entry.is_some_and(|e| e.tab_removed)) {
-                log::info!("window {h:#x} uncloaked on retry");
-                remove_pending(h);
+        let now = Instant::now();
+        let mut changed = false;
+        if !list.is_empty() {
+            let mirror = lock_hidden().clone();
+            for &h in &list {
+                let entry = mirror.iter().find(|e| e.hwnd == h);
+                if !alive(h) || entry.is_none_or(|e| !same_window(e)) || self.model.is_hidden(h) {
+                    // Dead, a reused HWND, or hidden again by the model: not pending any more.
+                    remove_pending(h);
+                    self.backoff.remove(&h);
+                    changed = true;
+                    continue;
+                }
+                let b = self.backoff.entry(h).or_insert(Backoff { next: now, delay: Duration::from_secs(1), last_log: None, touched: now });
+                if now < b.next {
+                    continue;
+                }
+                b.touched = now;
+                if !on_current_desktop(h) {
+                    b.next = now + b.delay; // wait for the native desktop switch
+                    continue;
+                }
+                match show_with(h, Method::Cloak, Src::Shared, entry.is_some_and(|e| e.tab_removed)) {
+                    Ok(()) => {
+                        log::info!("window {h:#x} restored on retry");
+                        remove_pending(h);
+                        changed = true;
+                        // Keep the back-off for a while: a late AddTab failure makes the window pending again.
+                        b.next = now + b.delay;
+                    }
+                    Err(e) => {
+                        if b.last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                            log::error!("window {h:#x} still not restored (next try in {:?}): {e}", b.delay * 2);
+                            b.last_log = Some(now);
+                        }
+                        b.delay = (b.delay * 2).min(Duration::from_secs(60));
+                        b.next = now + b.delay;
+                    }
+                }
             }
         }
-        sync_hidden(&self.model.hidden_windows());
-        if !lock_pending().is_empty() {
+        let pending = lock_pending().clone();
+        self.backoff.retain(|h, b| pending.contains(h) || b.touched.elapsed() < Duration::from_secs(120));
+        if changed {
+            sync_hidden(&self.model.hidden_windows());
+        }
+        // The next try: the earliest due time of a pending window.
+        let next = pending.iter().filter_map(|h| self.backoff.get(h).map(|b| b.next)).min();
+        if let Some(n) = next {
+            let ms = n.saturating_duration_since(Instant::now()).as_millis().clamp(250, 60_000) as u32;
+            arm_retry_in(ms);
+        } else if !pending.is_empty() {
             arm_retry();
         }
+    }
+
+    /// The shell came back: try the pending windows at once.
+    fn reset_backoff(&mut self) {
+        self.backoff.clear();
     }
 
     /// After a restart of the shell: remove the taskbar buttons of the hidden windows again.
     fn delete_tabs_again(&mut self) {
         for h in self.model.hidden_windows() {
-            if alive(h) && has_tab(h) && !tab_call(h, false) {
-                log::warn!("cannot remove the taskbar button of window {h:#x}");
+            if alive(h) && has_tab(h) {
+                tab_call(h, false);
             }
         }
     }
-
     /// Timer: find windows that the model calls hidden but that are visible.
     fn verify_hidden(&mut self) {
         for id in self.model.hidden_windows() {
@@ -873,10 +917,21 @@ impl App {
         }
     }
 
-    fn switch(&mut self, monitor: &str, ws: usize) {
+    /// Forget the windows that died. A workspace can disappear with them, so call this
+    /// before any read of the numbers.
+    fn prune_dead(&mut self) {
         for h in self.model.prune(alive) {
             log::info!("window {h:#x} died");
         }
+        if let Some(an) = self.anim.as_mut() {
+            for (mon, ws) in self.model.take_removed() {
+                an.invalidate(&mon, Some(ws));
+            }
+        }
+    }
+
+    fn switch(&mut self, monitor: &str, ws: usize) {
+        self.prune_dead();
         let before = self.model.active(monitor);
         let count = self.model.workspace_count(monitor);
         // Slide animation: the overlay must cover the screen BEFORE any window changes.
@@ -922,12 +977,15 @@ impl App {
         if fg.0.is_null() {
             return;
         }
+        self.prune_dead();
         self.on_window_seen(fg);
         let id = id_of(fg);
         let Some(plan) = self.model.neighbor_plan(id, delta) else { return };
         let before = self.window_loc(id);
         let mut animating = false;
-        if let (Some(an), Some(geo)) = (self.anim.as_mut(), monitor_geo(&plan.monitor)) {
+        if let (Some(an), Some(geo)) = (self.anim.as_mut(), monitor_geo(&plan.monitor))
+            && plan.dir != 0
+        {
             animating = an.begin(&plan.monitor, geo, plan.from, plan.to, plan.dir);
             arm_anim_backstop();
         }
@@ -959,6 +1017,8 @@ impl App {
             self.move_to_neighbor(if id == ID_MOVE_PREV { -1 } else { 1 });
             return;
         }
+        // First drop the dead windows: the number of workspaces can change with them.
+        self.prune_dead();
         let Some(mon) = self.current_monitor() else { return };
         let active = self.model.active(&mon).unwrap_or(1);
         let count = self.model.workspace_count(&mon);
@@ -973,8 +1033,12 @@ impl App {
                 self.invalidate_changed(before, self.window_loc(id_of(fg)));
             }
             // No wrap: at the first or the last workspace nothing happens (no bounce).
-            ID_PREV if active > 1 => self.switch(&mon, active - 1),
-            ID_NEXT if active < count => self.switch(&mon, active + 1),
+            ID_PREV | ID_NEXT => {
+                let delta = if id == ID_PREV { -1 } else { 1 };
+                if let Some(n) = model::neighbor_number(active, count, delta) {
+                    self.switch(&mon, n);
+                }
+            }
             _ => {}
         }
     }
@@ -1160,13 +1224,22 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            WM_RETRY_KICK => {
+                arm_retry();
+                LRESULT(0)
+            }
             m if m == TASKBAR_CREATED.get() && m != 0 => {
-                add_tray(hwnd);
-                // The shell restarted: make a new connection and retry the pending uncloaks.
-                reset_backend();
+                // The shell restarted: new objects on the shell thread, and the pending windows at once.
+                shell::reset();
                 // The taskbar forgot its buttons: remove them again for the windows that are hidden.
-                reset_taskbar();
-                with_app(|app| app.delete_tabs_again());
+                if with_app(|app| {
+                    app.reset_backoff();
+                    app.delete_tabs_again();
+                }) {
+                    add_tray(hwnd);
+                } else {
+                    repost(m, wp.0, lp.0); // the app state is in use: do it after the current message
+                }
                 arm_retry();
                 LRESULT(0)
             }
@@ -1260,7 +1333,7 @@ pub fn run() -> windows::core::Result<()> {
         init_cloak();
 
         let overlay = Overlay::new()?;
-        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new(), last_hide: HashMap::new(), last_switch: None, last_auto: HashMap::new(), anim: None }));
+        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new(), last_hide: HashMap::new(), last_switch: None, last_auto: HashMap::new(), anim: None, backoff: HashMap::new() }));
         if std::env::var_os("INDI_NO_ANIM").is_some() {
             log::info!("animation: off (INDI_NO_ANIM is set)");
         } else {
@@ -1291,7 +1364,7 @@ fn init_cloak() {
         log::info!("hide method: hide (INDI_NO_CLOAK is set)");
         return;
     }
-    match with_backend(|_| Ok(())) {
+    match shell::probe() {
         Ok(()) => {
             CLOAK_ENABLED.store(true, Ordering::SeqCst);
             log::info!("hide method: cloak");
@@ -1357,3 +1430,8 @@ pub fn install_console_handler() {
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
     }
 }
+
+
+
+
+
