@@ -19,6 +19,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, IUnknown, PCWSTR, w};
 
+use crate::anim::{self, Animator, Geo};
 use crate::hide::{self, Backend, CloakError};
 use crate::model::{Action, Hwnd, Model, WORKSPACE_COUNT};
 use crate::overlay::Overlay;
@@ -39,6 +40,9 @@ const WM_APP_EVENT: u32 = WM_APP + 2;
 const MENU_EXIT: usize = 1;
 const TIMER_VERIFY: usize = 1;
 const TIMER_RETRY: usize = 2;
+const TIMER_ANIM: usize = 3;
+/// The main thread removes the overlays this long after a slide starts, if the worker did not.
+const ANIM_BACKSTOP_MS: u32 = anim::spring::WATCHDOG_MS as u32 + 100;
 const MAX_REHIDE: u32 = 3;
 const VERIFY_MS: u32 = 300;
 
@@ -65,6 +69,8 @@ struct App {
     last_switch: Option<Instant>,
     /// Per monitor: time of the last automatic switch (focus on a hidden window).
     last_auto: HashMap<String, Instant>,
+    /// The slide animation. None if INDI_NO_ANIM is set.
+    anim: Option<Animator>,
 }
 
 fn hw(h: Hwnd) -> HWND {
@@ -359,6 +365,8 @@ fn show_window(h: Hwnd) {
 /// backend (it never uses the backend of the main thread, which can be in a COM call).
 /// Windows that stay cloaked remain in hidden.json.
 pub fn restore_all_hidden() {
+    // First remove every animation overlay. A overlay must never cover the restored windows.
+    anim::destroy_all();
     let list = std::mem::take(&mut *lock_hidden());
     let fresh = Backend::new().ok();
     let mut failed: Vec<HiddenEntry> = Vec::new();
@@ -396,6 +404,14 @@ fn recover_from_file() {
         lock_pending().extend(failed.iter().map(|e| e.hwnd));
         *lock_hidden() = failed;
         arm_retry();
+    }
+}
+
+/// Start the one-shot timer that removes the animation overlays if the worker did not.
+fn arm_anim_backstop() {
+    let main = MAIN_HWND.load(Ordering::SeqCst);
+    if main != 0 {
+        unsafe { SetTimer(Some(hw(main)), TIMER_ANIM, ANIM_BACKSTOP_MS, None) };
     }
 }
 
@@ -448,6 +464,15 @@ fn enum_monitors() -> Vec<HMONITOR> {
         let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut v as *mut _ as isize));
     }
     v
+}
+
+/// Place of a monitor and of its work area (the area without the taskbar), in physical pixels.
+fn monitor_geo(name: &str) -> Option<Geo> {
+    enum_monitors().into_iter().find_map(|hm| {
+        let mi = monitor_info(hm)?;
+        (monitor_name(hm).as_deref() == Some(name))
+            .then_some(Geo { monitor: hm.0 as isize, mon_rect: mi.monitorInfo.rcMonitor, work: mi.monitorInfo.rcWork })
+    })
 }
 
 fn find_monitor(name: &str) -> Option<(HMONITOR, RECT)> {
@@ -631,6 +656,21 @@ impl App {
         }
         self.apply(|m| m.set_monitors(&names));
         self.scan();
+        // New geometry: drop the old animation workers and snapshots, then prepare the new ones.
+        if self.anim.is_some() {
+            self.anim = Some(Animator::new_after_reset(self.anim.take()));
+            self.warm_anim();
+        }
+    }
+
+    /// Prepare the animation of all monitors (device, capture, overlay), so the first switch is fast.
+    fn warm_anim(&mut self) {
+        let Some(an) = self.anim.as_mut() else { return };
+        for name in self.model.monitor_ids() {
+            if let Some(geo) = monitor_geo(&name) {
+                an.warm(&name, geo);
+            }
+        }
     }
 
     /// Find manageable windows that the model does not know.
@@ -696,30 +736,47 @@ impl App {
             log::info!("window {h:#x} died");
         }
         let before = self.model.active(monitor);
+        // Slide animation: the overlay must cover the screen BEFORE any window changes.
+        let mut animating = false;
+        if let (Some(an), Some(from), Some(geo)) = (self.anim.as_mut(), before, monitor_geo(monitor))
+            && from != ws
+            && (1..=WORKSPACE_COUNT).contains(&ws)
+            && self.model.window_count(monitor, from) + self.model.window_count(monitor, ws) > 0
+        {
+            animating = an.begin(monitor, geo, from, ws);
+            if animating {
+                arm_anim_backstop();
+            }
+        }
         let mut focused = false;
         self.apply(|m| {
             let acts = m.switch(monitor, ws, &is_visible);
             focused = acts.iter().any(|a| matches!(a, Action::Focus(_)));
             acts
         });
-        if self.model.active(monitor) == before {
-            return;
-        }
-        self.last_switch = Some(Instant::now());
-        // A cloaked window can keep the keyboard focus. Move the focus to the desktop.
-        if !focused {
-            let fg = unsafe { GetForegroundWindow() };
-            if self.model.is_hidden(id_of(fg)) {
-                unsafe {
-                    let _ = SetForegroundWindow(GetShellWindow());
+        if self.model.active(monitor) != before {
+            self.last_switch = Some(Instant::now());
+            // A cloaked window can keep the keyboard focus. Move the focus to the desktop.
+            if !focused {
+                let fg = unsafe { GetForegroundWindow() };
+                if self.model.is_hidden(id_of(fg)) {
+                    unsafe {
+                        let _ = SetForegroundWindow(GetShellWindow());
+                    }
                 }
             }
         }
-        if let Some((hm, area)) = find_monitor(monitor) {
+        if animating {
+            // The windows are in place. The slide can start. The overlay hides the repaint.
+            if let Some(an) = self.anim.as_mut() {
+                an.switch_done(monitor);
+            }
+        } else if self.model.active(monitor) != before
+            && let Some((hm, area)) = find_monitor(monitor)
+        {
             self.overlay.show(hm, area, ws);
         }
     }
-
     fn on_hotkey(&mut self, id: i32) {
         let Some(mon) = self.current_monitor() else { return };
         let active = self.model.active(&mon).unwrap_or(1);
@@ -728,7 +785,14 @@ impl App {
             i if (ID_SWITCH + 1..=ID_SWITCH + n).contains(&i) => self.switch(&mon, (i - ID_SWITCH) as usize),
             i if (ID_MOVE + 1..=ID_MOVE + n).contains(&i) => {
                 let fg = unsafe { GetForegroundWindow() };
-                self.apply(|m| m.move_window(id_of(fg), (i - ID_MOVE) as usize, &is_visible));
+                let target = (i - ID_MOVE) as usize;
+                let from = self.model.workspace_of(id_of(fg));
+                self.apply(|m| m.move_window(id_of(fg), target, &is_visible));
+                // The snapshots of the two workspaces are not right any more.
+                if let Some(an) = self.anim.as_mut() {
+                    an.invalidate(&mon, Some(target));
+                    an.invalidate(&mon, from);
+                }
             }
             ID_PREV => self.switch(&mon, (active + WORKSPACE_COUNT - 2) % WORKSPACE_COUNT + 1),
             ID_NEXT => self.switch(&mon, active % WORKSPACE_COUNT + 1),
@@ -872,6 +936,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 with_app(|app| app.on_event(wp.0 as u32, hw(lp.0)));
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == TIMER_ANIM => {
+                // Backstop: no overlay may stay on the screen.
+                let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                anim::hide_all();
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_RETRY => {
                 let _ = KillTimer(Some(hwnd), TIMER_RETRY);
                 if !with_app(|app| app.retry_pending()) {
@@ -1007,8 +1077,14 @@ pub fn run() -> windows::core::Result<()> {
         init_cloak();
 
         let overlay = Overlay::new()?;
-        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new(), last_hide: HashMap::new(), last_switch: None, last_auto: HashMap::new() }));
+        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new(), last_hide: HashMap::new(), last_switch: None, last_auto: HashMap::new(), anim: None }));
+        if std::env::var_os("INDI_NO_ANIM").is_some() {
+            log::info!("animation: off (INDI_NO_ANIM is set)");
+        } else {
+            with_app(|app| app.anim = Some(Animator::new()));
+        }
         with_app(|app| app.refresh_monitors());
+        with_app(|app| app.warm_anim());
 
         register_hotkeys(hwnd);
         install_hooks();
