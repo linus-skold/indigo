@@ -8,7 +8,12 @@
 //!   fail at once (the caller then uses the SWP fallback, or marks the window as pending).
 //! - A taskbar button call is only queued. The main thread does not wait for it.
 //!   If an AddTab fails, `win::on_tab_add_failed` makes the window pending.
-//! - A call whose caller gave up is skipped when the worker gets to it.
+//! - A call whose caller gave up is skipped if it has not started. A call that has already
+//!   started cannot be stopped. It stays in `IN_FLIGHT` until it ends, and a show of that window
+//!   is never complete (the window stays pending, with its record in hidden.json). When such a
+//!   call ends after its caller gave up, the main thread gets a message (`win::on_late_shell_call`)
+//!   and decides (see `util::late_action`).
+//! - `close` is for the exit paths: the worker then starts no new job.
 //!
 //! The exit paths do not use this thread. They use their own objects and a helper thread with a
 //! time limit (see `restore_entries` in win.rs).
@@ -39,6 +44,50 @@ enum Job {
 }
 
 static TX: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+/// Windows with a cloak or uncloak call that has started and not ended.
+static IN_FLIGHT: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// Windows with a taskbar button call that has started and not ended.
+static TAB_FLIGHT: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// Set by `close`: the worker starts no new job.
+static CLOSED: AtomicBool = AtomicBool::new(false);
+/// A busy period ended with a successful call.
+static RECOVERED: AtomicBool = AtomicBool::new(false);
+static WAS_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn lock(v: &Mutex<Vec<isize>>) -> std::sync::MutexGuard<'_, Vec<isize>> {
+    v.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// True if a cloak or uncloak call of this window has started and not ended.
+pub fn in_flight(h: isize) -> bool {
+    lock(&IN_FLIGHT).contains(&h)
+}
+
+/// True if a taskbar button call of this window has started and not ended.
+pub fn tab_in_flight(h: isize) -> bool {
+    lock(&TAB_FLIGHT).contains(&h)
+}
+
+/// True if a call of this window is not finished: a cloak call or a taskbar button call has started.
+pub fn unfinished(h: isize) -> bool {
+    in_flight(h) || tab_in_flight(h)
+}
+
+/// The exit path starts: the worker thread starts no new job. A job that has started can still end later.
+pub fn close() {
+    CLOSED.store(true, Ordering::SeqCst);
+}
+
+/// True once after the shell calls work again after a busy period.
+pub fn take_recovered() -> bool {
+    RECOVERED.swap(false, Ordering::SeqCst)
+}
+
+fn note_success() {
+    if WAS_BUSY.swap(false, Ordering::SeqCst) {
+        RECOVERED.store(true, Ordering::SeqCst);
+    }
+}
 static BAD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -52,6 +101,7 @@ pub fn is_busy() -> bool {
 }
 
 fn set_busy() {
+    WAS_BUSY.store(true, Ordering::SeqCst);
     BAD_UNTIL_MS.store(now_ms() + BAD_MS, Ordering::SeqCst);
 }
 
@@ -93,7 +143,7 @@ pub fn probe() -> Result<(), CloakError> {
 /// Cloak (true) or uncloak (false) a window. It waits at most `CALL_TIMEOUT_MS`.
 pub fn cloak(h: isize, cloak: bool) -> Result<(), CloakError> {
     if is_busy() {
-        return Err(CloakError::Connect("the shell is busy (it did not answer a short time ago)".to_string()));
+        return Err(CloakError::Busy("the shell did not answer a short time ago".to_string()));
     }
     let (reply, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -103,7 +153,11 @@ pub fn cloak(h: isize, cloak: bool) -> Result<(), CloakError> {
     match rx.recv_timeout(Duration::from_millis(CALL_TIMEOUT_MS)) {
         Ok(r) => r,
         Err(_) => {
+            // Tell the worker first, then look once more: an answer that came in the meantime counts.
             cancel.store(true, Ordering::SeqCst);
+            if let Ok(r) = rx.try_recv() {
+                return r;
+            }
             set_busy();
             Err(CloakError::Connect("the shell does not answer".to_string()))
         }
@@ -206,21 +260,41 @@ fn worker(rx: Receiver<Job>) {
     }
     let mut st = State { backend: None, tabs: None, vdm: None };
     while let Ok(job) = rx.recv() {
+        if CLOSED.load(Ordering::SeqCst) {
+            continue; // the exit path runs: start nothing new
+        }
         match job {
             Job::Cloak { h, cloak, cancel, reply } => {
                 if cancel.load(Ordering::SeqCst) {
-                    continue; // the caller gave up
+                    continue; // the caller gave up before the call started
                 }
-                let _ = reply.send(st.cloak(h, cloak));
+                lock(&IN_FLIGHT).push(h);
+                let r = st.cloak(h, cloak);
+                lock(&IN_FLIGHT).retain(|&w| w != h);
+                if r.is_ok() {
+                    note_success();
+                }
+                let delivered = reply.send(r).is_ok();
+                // The caller gave up while the call ran: the main thread must look at the window.
+                if !delivered || cancel.load(Ordering::SeqCst) {
+                    crate::win::on_late_shell_call(h, cloak);
+                }
             }
             Job::Probe { reply } => {
                 let _ = reply.send(st.backend().map(|_| ()));
             }
             Job::Desktop { h, reply } => {
-                let _ = reply.send(st.on_desktop(h));
+                let r = st.on_desktop(h);
+                note_success();
+                let _ = reply.send(r);
             }
             Job::Tab { h, add } => {
-                if !st.tab(h, add) && add {
+                lock(&TAB_FLIGHT).push(h);
+                let ok = st.tab(h, add);
+                lock(&TAB_FLIGHT).retain(|&w| w != h);
+                if ok {
+                    note_success();
+                } else if add {
                     crate::win::on_tab_add_failed(h);
                 }
             }

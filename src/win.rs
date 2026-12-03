@@ -43,8 +43,10 @@ const NUMBER_KEYS: i32 = 9;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_APP_EVENT: u32 = WM_APP + 2;
-/// The shell thread asks the main thread to start the retry timer.
-const WM_RETRY_KICK: u32 = WM_APP + 3;
+/// The shell thread tells the main thread: a call ended after its caller gave up (wParam: window, lParam: 1 = cloak).
+const WM_LATE_CALL: u32 = WM_APP + 4;
+/// The shell thread tells the main thread: AddTab failed (wParam: window).
+const WM_TAB_FAILED: u32 = WM_APP + 5;
 const MENU_EXIT: usize = 1;
 const TIMER_VERIFY: usize = 1;
 const TIMER_RETRY: usize = 2;
@@ -162,27 +164,34 @@ fn tab_call(h: Hwnd, add: bool) {
     shell::tab(h, add);
 }
 
-/// The shell thread could not add the taskbar button again. The window becomes pending: it stays
-/// in hidden.json, and the retry timer tries again.
-pub fn on_tab_add_failed(h: Hwnd) {
-    set_tab(h);
-    add_pending(h);
-    // Keep a record in the mirror and in the file (the window is not hidden any more).
-    {
-        let mut m = lock_hidden();
-        if !m.iter().any(|e| e.hwnd == h) {
-            m.push(HiddenEntry { hwnd: h, pid: pid_of(hw(h)), method: Method::Cloak, tab_removed: true });
-            util::save_hidden(&m);
-        }
-    }
+fn post_to_main(msg: u32, wp: usize, lp: isize) {
     let main = MAIN_HWND.load(Ordering::SeqCst);
     if main != 0 {
         unsafe {
-            let _ = PostMessageW(Some(hw(main)), WM_RETRY_KICK, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hw(main)), msg, WPARAM(wp), LPARAM(lp));
         }
     }
 }
 
+/// The shell thread could not add the taskbar button again. The main thread makes the window
+/// pending (it is the only writer of the list and of hidden.json).
+pub fn on_tab_add_failed(h: Hwnd) {
+    post_to_main(WM_TAB_FAILED, h as usize, 0);
+}
+
+/// A shell call ended after its caller gave up. The main thread decides what to do.
+pub fn on_late_shell_call(h: Hwnd, cloak: bool) {
+    post_to_main(WM_LATE_CALL, h as usize, isize::from(cloak));
+}
+
+/// Make sure that the mirror and the file hold a record of a window (it is pending).
+fn ensure_record(h: Hwnd) {
+    let mut m = lock_hidden();
+    if !m.iter().any(|e| e.hwnd == h) {
+        m.push(HiddenEntry { hwnd: h, pid: pid_of(hw(h)), method: Method::Cloak, tab_removed: has_tab(h) });
+        util::save_hidden(&m);
+    }
+}
 fn lock_pending() -> std::sync::MutexGuard<'static, Vec<Hwnd>> {
     PENDING.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -311,8 +320,11 @@ fn show_with(h: Hwnd, method: Method, src: Src, tab: bool) -> Result<(), String>
             problem = Some(format!("still cloaked: {}", err.map_or_else(|| "no error".to_string(), |e| e.to_string())));
         }
     }
-    // The window can be hidden with SWP (method Hide, or a cloak that fell back).
-    if method == Method::Hide || unsafe { !IsWindowVisible(w).as_bool() } {
+    // Only a window that was hidden with SWP gets an SWP show. A window with method Cloak that is
+    // not visible (for example closed to the tray) must stay as it is: an entry that is processed
+    // twice (after an exit that did not finish) must not show it. A cloak that fell back to SWP
+    // has the method Hide in the record.
+    if method == Method::Hide {
         swp(h, true);
     }
     let _ = RECENT_SHOWN.try_with(|m| {
@@ -336,8 +348,10 @@ fn show_with(h: Hwnd, method: Method, src: Src, tab: bool) -> Result<(), String>
             }
         }
     }
-    if hide::still_cloaked(w) && problem.is_none() {
-        problem = Some("still cloaked".to_string());
+    // A cloak call of this window can still be running (a late one can land after this show).
+    // Then the show is not complete: the window stays pending, with its record.
+    if problem.is_none() {
+        problem = util::show_problem(hide::still_cloaked(w), shell::in_flight(h)).map(str::to_string);
     }
     match problem {
         None => Ok(()),
@@ -406,17 +420,20 @@ fn show_window(h: Hwnd) {
 /// `budget` in total. An entry that failed or did not finish in time is returned: the caller
 /// keeps it in hidden.json. A COM object is made only if an entry needs it.
 fn restore_entries(entries: Vec<HiddenEntry>, budget: Duration) -> Vec<HiddenEntry> {
-    for e in &entries {
+    // Only the windows that were hidden with SWP (see `show_with`). Cloaked windows need COM.
+    for e in entries.iter().filter(|e| e.method == Method::Hide) {
         if alive(e.hwnd) {
             swp(e.hwnd, true);
         }
     }
+    // A cloak or a taskbar call that has started can still end after this function: unfinished.
+    let unfinished: Vec<HiddenEntry> = entries.iter().copied().filter(|e| shell::unfinished(e.hwnd)).collect();
     let need: Vec<HiddenEntry> = entries
         .into_iter()
         .filter(|e| alive(e.hwnd) && (e.method == Method::Cloak || e.tab_removed || hide::still_cloaked(hw(e.hwnd))))
         .collect();
     if need.is_empty() {
-        return Vec::new();
+        return unfinished;
     }
     let results: std::sync::Arc<Mutex<Vec<Hwnd>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
     let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -451,7 +468,20 @@ fn restore_entries(entries: Vec<HiddenEntry>, budget: Duration) -> Vec<HiddenEnt
         }
     }
     let ok = results.lock().unwrap_or_else(|x| x.into_inner()).clone();
-    need.into_iter().filter(|e| !ok.contains(&e.hwnd)).collect()
+    let mut failed: Vec<HiddenEntry> = need.into_iter().filter(|e| !ok.contains(&e.hwnd)).collect();
+    // A call in flight is unfinished, also if the helper reported success.
+    for e in unfinished {
+        if !failed.iter().any(|f| f.hwnd == e.hwnd) {
+            failed.push(e);
+        }
+    }
+    for e in failed.iter_mut() {
+        // A taskbar call that is still running can remove the button after our AddTab.
+        if shell::tab_in_flight(e.hwnd) {
+            e.tab_removed = true;
+        }
+    }
+    failed
 }
 
 /// Time that the exit paths give to the uncloak and the AddTab calls.
@@ -461,6 +491,8 @@ const RESTORE_BUDGET: Duration = Duration::from_secs(2);
 /// the main thread (it can be inside a COM call), and it never waits longer than `RESTORE_BUDGET`.
 /// Windows that stay cloaked, or without a taskbar button, remain in hidden.json.
 pub fn restore_all_hidden() {
+    // The shell thread starts no new job from now (a late DeleteTab must not follow our AddTab).
+    shell::close();
     // First remove every animation overlay. A overlay must never cover the restored windows.
     anim::destroy_all();
     let list = std::mem::take(&mut *lock_hidden());
@@ -717,6 +749,10 @@ impl App {
     /// failure is logged the first time and then at most once a minute. hidden.json is written only
     /// when the list changes.
     fn retry_pending(&mut self) {
+        // The shell works again after a busy period: try everything at once, from a delay of 1 s.
+        if shell::take_recovered() {
+            self.backoff.clear();
+        }
         let list: Vec<Hwnd> = lock_pending().clone();
         let now = Instant::now();
         let mut changed = false;
@@ -740,12 +776,15 @@ impl App {
                     b.next = now + b.delay; // wait for the native desktop switch
                     continue;
                 }
-                match show_with(h, Method::Cloak, Src::Shared, entry.is_some_and(|e| e.tab_removed)) {
+                let method = entry.map_or(Method::Cloak, |e| e.method);
+                match show_with(h, method, Src::Shared, entry.is_some_and(|e| e.tab_removed)) {
                     Ok(()) => {
                         log::info!("window {h:#x} restored on retry");
                         remove_pending(h);
                         changed = true;
-                        // Keep the back-off for a while: a late AddTab failure makes the window pending again.
+                        // The delay starts again at 1 s. The entry stays for a while: a late AddTab
+                        // failure makes the window pending again, and the next try waits 1 s.
+                        b.delay = Duration::from_secs(1);
                         b.next = now + b.delay;
                     }
                     Err(e) => {
@@ -771,6 +810,34 @@ impl App {
             arm_retry_in(ms);
         } else if !pending.is_empty() {
             arm_retry();
+        }
+    }
+
+    /// The shell thread says that AddTab failed for a window. The window is pending, with a record.
+    fn handle_tab_failed(&mut self, h: Hwnd) {
+        if !alive(h) {
+            return;
+        }
+        set_tab(h);
+        add_pending(h);
+        ensure_record(h);
+        self.backoff.remove(&h);
+        arm_retry();
+    }
+
+    /// A shell call ended after its caller gave up. See `util::late_action`.
+    fn handle_late_call(&mut self, h: Hwnd, cloak: bool) {
+        match util::late_action(alive(h), self.model.is_hidden(h), cloak) {
+            util::LateAction::Nothing => {}
+            util::LateAction::KeepHidden => log::info!("window {h:#x}: a late cloak landed, the window is hidden"),
+            util::LateAction::MakePending => {
+                log::warn!("window {h:#x}: a late cloak landed, but the window must show: pending");
+                add_pending(h);
+                ensure_record(h);
+                self.backoff.remove(&h);
+                arm_retry();
+            }
+            util::LateAction::Verify => arm_verify(),
         }
     }
 
@@ -1224,8 +1291,16 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 PostQuitMessage(0);
                 LRESULT(0)
             }
-            WM_RETRY_KICK => {
-                arm_retry();
+            WM_TAB_FAILED => {
+                if !with_app(|app| app.handle_tab_failed(wp.0 as Hwnd)) {
+                    repost(msg, wp.0, lp.0);
+                }
+                LRESULT(0)
+            }
+            WM_LATE_CALL => {
+                if !with_app(|app| app.handle_late_call(wp.0 as Hwnd, lp.0 != 0)) {
+                    repost(msg, wp.0, lp.0);
+                }
                 LRESULT(0)
             }
             m if m == TASKBAR_CREATED.get() && m != 0 => {
@@ -1430,6 +1505,9 @@ pub fn install_console_handler() {
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
     }
 }
+
+
+
 
 
 

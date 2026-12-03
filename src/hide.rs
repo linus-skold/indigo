@@ -42,11 +42,13 @@ unsafe fn slot(p: *mut c_void, idx: usize) -> *const c_void {
 }
 
 /// Why a cloak call failed. `Connect` is a problem with the link to the shell.
-/// `Window` is a problem with one window.
+/// `Window` is a problem with one window. `Busy` means that the shell did not answer a short
+/// time ago and the call was not even tried (it does not count as a failure of the backend).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloakError {
     Connect(String),
     Window(String),
+    Busy(String),
 }
 
 impl std::fmt::Display for CloakError {
@@ -54,6 +56,7 @@ impl std::fmt::Display for CloakError {
         match self {
             CloakError::Connect(s) => write!(f, "connect: {s}"),
             CloakError::Window(s) => write!(f, "window: {s}"),
+            CloakError::Busy(s) => write!(f, "busy: {s}"),
         }
     }
 }
