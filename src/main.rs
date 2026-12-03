@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod hide;
 mod model;
 mod overlay;
 mod util;
@@ -12,6 +13,17 @@ use windows::core::w;
 
 fn main() {
     util::init_logger();
+
+    if std::env::args().any(|a| a == "--selftest") {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        let (ok, report) = hide::selftest();
+        let _ = std::fs::write(util::data_dir().join("selftest.txt"), &report);
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+        print!("{report}");
+        std::process::exit(if ok { 0 } else { 1 });
+    }
 
     // Show all hidden windows if the app panics.
     let prev = std::panic::take_hook();
