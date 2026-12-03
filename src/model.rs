@@ -98,7 +98,6 @@ impl Model {
         self.locate(hwnd).map(|(mi, _, _)| self.monitors[mi].id.as_str())
     }
 
-    #[cfg(test)]
     /// Workspace number (1-based) that holds the window.
     pub fn workspace_of(&self, hwnd: Hwnd) -> Option<usize> {
         self.locate(hwnd).map(|(_, si, _)| si + 1)

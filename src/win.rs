@@ -5,10 +5,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -18,9 +17,10 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, w};
 
+use crate::hide::{self, Backend};
 use crate::model::{Action, Hwnd, Model, WORKSPACE_COUNT};
 use crate::overlay::Overlay;
-use crate::util::{self, HiddenEntry};
+use crate::util::{self, HiddenEntry, Method};
 
 // ---- Hotkey configuration (all hotkeys are defined here) ----
 const BASE_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
@@ -58,6 +58,8 @@ struct App {
     rehide: HashMap<Hwnd, (Instant, u32)>,
     /// Per window: time of the last hide that we posted.
     last_hide: HashMap<Hwnd, Instant>,
+    /// Time of the last workspace switch.
+    last_switch: Option<Instant>,
 }
 
 fn hw(h: Hwnd) -> HWND {
@@ -80,22 +82,91 @@ fn alive(h: Hwnd) -> bool {
 
 // ---- Hidden window list: shared state, file and restore ----
 
+/// Hide method of each window that is hidden now (or is about to be hidden).
+static METHODS: Mutex<Vec<(Hwnd, Method)>> = Mutex::new(Vec::new());
+/// False if the cloak backend does not work. Then all hides use SWP_HIDEWINDOW.
+static CLOAK_ENABLED: AtomicBool = AtomicBool::new(false);
+static CLOAK_FAILS: AtomicU32 = AtomicU32::new(0);
+const MAX_CLOAK_FAILS: u32 = 3;
+
+thread_local! {
+    /// The shell COM backend of this thread (COM objects belong to one apartment).
+    static BACKEND: RefCell<Option<Backend>> = const { RefCell::new(None) };
+}
+
 fn lock_hidden() -> std::sync::MutexGuard<'static, Vec<HiddenEntry>> {
     HIDDEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Write the list of hidden windows (with PIDs) to the mirror and to hidden.json.
+fn lock_methods() -> std::sync::MutexGuard<'static, Vec<(Hwnd, Method)>> {
+    METHODS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn preferred_method() -> Method {
+    if CLOAK_ENABLED.load(Ordering::SeqCst) { Method::Cloak } else { Method::Hide }
+}
+
+fn method_of(h: Hwnd) -> Option<Method> {
+    lock_methods().iter().find(|(w, _)| *w == h).map(|(_, m)| *m)
+}
+
+fn set_method(h: Hwnd, m: Method) {
+    let mut v = lock_methods();
+    match v.iter_mut().find(|(w, _)| *w == h) {
+        Some(e) => e.1 = m,
+        None => v.push((h, m)),
+    }
+}
+
+/// Run `f` with the cloak backend of this thread. The backend is created on first use.
+fn with_backend<R>(f: impl FnOnce(&Backend) -> Result<R, String>) -> Result<R, String> {
+    BACKEND
+        .try_with(|b| {
+            let mut b = b.try_borrow_mut().map_err(|_| "backend is busy".to_string())?;
+            if b.is_none() {
+                *b = Some(Backend::new()?);
+            }
+            match b.as_ref() {
+                Some(be) => f(be),
+                None => Err("no backend".to_string()),
+            }
+        })
+        .unwrap_or_else(|_| Err("thread state gone".to_string()))
+}
+
+fn reset_backend() {
+    let _ = BACKEND.try_with(|b| {
+        if let Ok(mut b) = b.try_borrow_mut() {
+            *b = None;
+        }
+    });
+}
+
+/// Cloak or uncloak. One retry with a new connection to the shell (for example after an explorer restart).
+fn cloak_call(h: Hwnd, cloak: bool) -> Result<(), String> {
+    match with_backend(|b| b.set_cloak(hw(h), cloak)) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            reset_backend();
+            with_backend(|b| b.set_cloak(hw(h), cloak)).map_err(|e| format!("{first}; retry: {e}"))
+        }
+    }
+}
+
+/// Write the list of hidden windows (with PID and method) to the mirror and to hidden.json.
 fn sync_hidden(list: &[Hwnd]) {
     // Keep the PID that we recorded when we first hid the window (HWND reuse).
     let old = lock_hidden().clone();
     let entries: Vec<HiddenEntry> = list
         .iter()
-        .map(|&h| match old.iter().find(|e| e.hwnd == h) {
-            Some(e) => *e,
-            None => HiddenEntry { hwnd: h, pid: pid_of(hw(h)) },
+        .map(|&h| {
+            let prev = old.iter().find(|e| e.hwnd == h);
+            let method = method_of(h).or(prev.map(|e| e.method)).unwrap_or(Method::Hide);
+            HiddenEntry { hwnd: h, pid: prev.map_or_else(|| pid_of(hw(h)), |e| e.pid), method }
         })
         .collect();
     util::save_hidden(&entries);
+    lock_methods().retain(|(h, _)| list.contains(h));
     *lock_hidden() = entries;
 }
 
@@ -105,24 +176,34 @@ fn same_window(e: &HiddenEntry) -> bool {
 }
 
 thread_local! {
-    /// Windows that we showed a short time ago. A show is asynchronous, so
-    /// `IsWindowVisible` can still be false for a short time.
+    /// Windows that we showed a short time ago. A show can be asynchronous, so the
+    /// visible state can lag for a short time.
     static RECENT_SHOWN: RefCell<HashMap<Hwnd, Instant>> = RefCell::new(HashMap::new());
 }
 const SHOW_GRACE: Duration = Duration::from_millis(750);
 
-fn is_visible(h: Hwnd) -> bool {
-    let shown = unsafe { IsWindowVisible(hw(h)).as_bool() };
-    shown
-        || RECENT_SHOWN
-            .try_with(|r| r.borrow().get(&h).is_some_and(|t| t.elapsed() < SHOW_GRACE))
-            .unwrap_or(false)
+fn recently_shown(h: Hwnd) -> bool {
+    RECENT_SHOWN
+        .try_with(|r| r.borrow().get(&h).is_some_and(|t| t.elapsed() < SHOW_GRACE))
+        .unwrap_or(false)
 }
 
-fn set_visible(h: Hwnd, visible: bool) {
-    if !alive(h) {
-        return;
+/// True if the window shows on screen: visible and not cloaked.
+fn is_visible(h: Hwnd) -> bool {
+    let shown = unsafe { IsWindowVisible(hw(h)).as_bool() } && hide::cloaked_state(hw(h)) == 0;
+    shown || recently_shown(h)
+}
+
+/// True if a window that we hid still shows. A cloaked window stays "visible" to
+/// `IsWindowVisible`, so the check depends on the method.
+fn shown_despite_hide(h: Hwnd) -> bool {
+    match method_of(h) {
+        Some(Method::Cloak) => hide::cloaked_state(hw(h)) == 0,
+        _ => unsafe { IsWindowVisible(hw(h)).as_bool() },
     }
+}
+
+fn swp(h: Hwnd, visible: bool) {
     let flag = if visible { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
     // SetWindowPos keeps the minimized and maximized state of the window.
     // SWP_ASYNCWINDOWPOS: a hung app must not block this thread or the exit path.
@@ -140,23 +221,70 @@ fn set_visible(h: Hwnd, visible: bool) {
     if let Err(e) = r {
         log::warn!("cannot {} window {h:#x}: {e}", if visible { "show" } else { "hide" });
     }
-    let _ = RECENT_SHOWN.try_with(|m| {
-        if visible {
-            let mut m = m.borrow_mut();
-            m.retain(|_, t| t.elapsed() < SHOW_GRACE);
-            m.insert(h, Instant::now());
-        } else {
-            m.borrow_mut().remove(&h);
+}
+
+/// Undo a hide that used `method`.
+fn show_with(h: Hwnd, method: Method) {
+    if !alive(h) {
+        return;
+    }
+    match method {
+        Method::Cloak => {
+            // The call goes to the shell, not to the app. A hung app does not block it.
+            if let Err(e) = cloak_call(h, false) {
+                log::error!("cannot uncloak window {h:#x}: {e}");
+            }
+            // Fallback: the cloak may have failed and the window may be hidden with SWP.
+            if unsafe { !IsWindowVisible(hw(h)).as_bool() } {
+                swp(h, true);
+            }
         }
+        Method::Hide => swp(h, true),
+    }
+    let _ = RECENT_SHOWN.try_with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|_, t| t.elapsed() < SHOW_GRACE);
+        m.insert(h, Instant::now());
     });
+}
+
+/// Hide a window with the method that is recorded for it. A failed cloak falls back to SWP.
+fn hide_window(h: Hwnd) {
+    if !alive(h) {
+        return;
+    }
+    if method_of(h) == Some(Method::Cloak) {
+        match cloak_call(h, true) {
+            Ok(()) => {
+                CLOAK_FAILS.store(0, Ordering::SeqCst);
+                let _ = RECENT_SHOWN.try_with(|m| m.borrow_mut().remove(&h));
+                return;
+            }
+            Err(e) => {
+                log::warn!("cannot cloak window {h:#x}, use hide: {e}");
+                set_method(h, Method::Hide);
+                if CLOAK_FAILS.fetch_add(1, Ordering::SeqCst) + 1 >= MAX_CLOAK_FAILS {
+                    log::error!("cloak failed {MAX_CLOAK_FAILS} times: use hide for all windows");
+                    CLOAK_ENABLED.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+    swp(h, false);
+    let _ = RECENT_SHOWN.try_with(|m| m.borrow_mut().remove(&h));
+}
+
+fn show_window(h: Hwnd) {
+    show_with(h, method_of(h).unwrap_or(Method::Hide));
 }
 
 /// Show every window that the app hid. This needs no app state.
 pub fn restore_all_hidden() {
     let list = std::mem::take(&mut *lock_hidden());
     for e in list.iter().filter(|e| same_window(e)) {
-        set_visible(e.hwnd, true);
+        show_with(e.hwnd, e.method);
     }
+    lock_methods().clear();
     util::save_hidden(&[]);
 }
 
@@ -164,8 +292,8 @@ pub fn restore_all_hidden() {
 fn recover_from_file() {
     for e in util::load_hidden() {
         if same_window(&e) {
-            log::info!("recover window {:#x}", e.hwnd);
-            set_visible(e.hwnd, true);
+            log::info!("recover window {:#x} ({:?})", e.hwnd, e.method);
+            show_with(e.hwnd, e.method);
         }
     }
     util::save_hidden(&[]);
@@ -256,9 +384,9 @@ fn is_manageable(h: HWND) -> bool {
         if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
             return false;
         }
-        let mut cloaked = 0u32;
-        let r = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4);
-        if r.is_ok() && cloaked != 0 {
+        // Skip windows that others cloaked (other native virtual desktops, suspended UWP apps).
+        // A window that we cloaked and showed a moment ago can still look cloaked.
+        if hide::cloaked_state(h) != 0 && !recently_shown(id_of(h)) {
             return false;
         }
         if GetWindowTextLengthW(h) == 0 {
@@ -293,6 +421,14 @@ impl App {
             }
             return;
         }
+        // Record the method before the first save, so the file says how to undo each hide.
+        for a in &actions {
+            if let Action::Hide(h) = a
+                && method_of(*h).is_none()
+            {
+                set_method(*h, preferred_method());
+            }
+        }
         let mut both = before;
         both.extend(after.iter().copied());
         both.sort_unstable();
@@ -304,13 +440,14 @@ impl App {
                 Action::Hide(h) => {
                     hid = true;
                     self.last_hide.insert(h, Instant::now());
-                    set_visible(h, false)
+                    hide_window(h)
                 }
-                Action::Show(h) => set_visible(h, true),
+                Action::Show(h) => show_window(h),
                 Action::Focus(h) => focus(h),
             }
         }
-        if both != after {
+        // Save again: a cloak can have fallen back to hide, and some windows are shown now.
+        if both != after || hid {
             sync_hidden(&after);
         }
         if hid {
@@ -334,7 +471,7 @@ impl App {
             }
             // Hides are asynchronous and some can still wait in the queue of the app.
             // Post a show first. The queue is FIFO, so the window ends visible.
-            set_visible(id, true);
+            show_window(id);
             self.apply(|m| {
                 m.unmark_hidden(id);
                 Vec::new()
@@ -347,7 +484,7 @@ impl App {
     /// Timer: find windows that the model calls hidden but that are visible.
     fn verify_hidden(&mut self) {
         for id in self.model.hidden_windows() {
-            if alive(id) && unsafe { IsWindowVisible(hw(id)).as_bool() } {
+            if alive(id) && shown_despite_hide(id) {
                 self.rehide(id);
             }
         }
@@ -386,7 +523,7 @@ impl App {
             // An app showed a window that we hid. Hide it again.
             // Count only the timer checks. An event can be older than our hide.
             let fresh = self.last_hide.get(&id).is_some_and(|t| t.elapsed() < Duration::from_millis(VERIFY_MS as u64));
-            if !fresh && unsafe { IsWindowVisible(h).as_bool() } {
+            if !fresh && shown_despite_hide(id) {
                 arm_verify();
             }
             return;
@@ -424,9 +561,24 @@ impl App {
             log::info!("window {h:#x} died");
         }
         let before = self.model.active(monitor);
-        self.apply(|m| m.switch(monitor, ws, &is_visible));
+        let mut focused = false;
+        self.apply(|m| {
+            let acts = m.switch(monitor, ws, &is_visible);
+            focused = acts.iter().any(|a| matches!(a, Action::Focus(_)));
+            acts
+        });
         if self.model.active(monitor) == before {
             return;
+        }
+        self.last_switch = Some(Instant::now());
+        // A cloaked window can keep the keyboard focus. Move the focus to the desktop.
+        if !focused {
+            let fg = unsafe { GetForegroundWindow() };
+            if self.model.is_hidden(id_of(fg)) {
+                unsafe {
+                    let _ = SetForegroundWindow(GetShellWindow());
+                }
+            }
         }
         if let Some((hm, area)) = find_monitor(monitor) {
             self.overlay.show(hm, area, ws);
@@ -461,6 +613,17 @@ impl App {
                 self.last_hide.remove(&id);
             }
             EVENT_SYSTEM_FOREGROUND => {
+                if self.model.is_hidden(id) {
+                    // The user activated a window that we hid (taskbar or Alt+Tab).
+                    // Switch to its workspace. Ignore the focus that Windows moves by itself after a switch.
+                    let fresh = self.last_switch.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+                    let target = self.model.monitor_of(id).map(str::to_string).zip(self.model.workspace_of(id));
+                    if let (false, Some((mon, ws))) = (fresh, target) {
+                        self.model.touch(id);
+                        self.switch(&mon, ws);
+                    }
+                    return;
+                }
                 self.on_window_seen(h);
                 self.model.touch(id);
             }
@@ -671,9 +834,10 @@ pub fn run() -> windows::core::Result<()> {
         TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
 
         recover_from_file();
+        init_cloak();
 
         let overlay = Overlay::new()?;
-        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new(), last_hide: HashMap::new() }));
+        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new(), last_hide: HashMap::new(), last_switch: None }));
         with_app(|app| app.refresh_monitors());
 
         register_hotkeys(hwnd);
@@ -690,6 +854,21 @@ pub fn run() -> windows::core::Result<()> {
     }
     shutdown();
     Ok(())
+}
+
+/// Choose the hide method at startup. Cloak if the shell backend works, else SWP_HIDEWINDOW.
+fn init_cloak() {
+    if std::env::var_os("INDI_NO_CLOAK").is_some() {
+        log::info!("hide method: hide (INDI_NO_CLOAK is set)");
+        return;
+    }
+    match with_backend(|_| Ok(())) {
+        Ok(()) => {
+            CLOAK_ENABLED.store(true, Ordering::SeqCst);
+            log::info!("hide method: cloak");
+        }
+        Err(e) => log::warn!("hide method: hide (cloak backend failed: {e})"),
+    }
 }
 
 fn register_hotkeys(hwnd: HWND) {
@@ -714,6 +893,8 @@ fn install_hooks() {
         EVENT_SYSTEM_MOVESIZEEND,
         EVENT_SYSTEM_FOREGROUND,
         EVENT_OBJECT_LOCATIONCHANGE,
+        // A window that we cloaked can be uncloaked by the shell (for example on a native desktop switch).
+        EVENT_OBJECT_UNCLOAKED,
     ];
     for e in events {
         let h = unsafe { SetWinEventHook(e, e, None, Some(win_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };

@@ -49,10 +49,21 @@ pub fn init_logger() {
     }
 }
 
+/// How indi hid a window. An old hidden.json has no method: it counts as `Hide`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Method {
+    #[default]
+    Hide,
+    Cloak,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HiddenEntry {
     pub hwnd: isize,
     pub pid: u32,
+    #[serde(default)]
+    pub method: Method,
 }
 
 fn hidden_path() -> PathBuf {
@@ -75,4 +86,23 @@ pub fn load_hidden() -> Vec<HiddenEntry> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_file_without_method_means_hide() {
+        let v: Vec<HiddenEntry> = serde_json::from_str(r#"[{"hwnd":5,"pid":7}]"#).unwrap();
+        assert_eq!(v, vec![HiddenEntry { hwnd: 5, pid: 7, method: Method::Hide }]);
+    }
+
+    #[test]
+    fn method_round_trips() {
+        let e = HiddenEntry { hwnd: 1, pid: 2, method: Method::Cloak };
+        let s = serde_json::to_string(&[e]).unwrap();
+        assert!(s.contains("\"cloak\""));
+        assert_eq!(serde_json::from_str::<Vec<HiddenEntry>>(&s).unwrap(), vec![e]);
+    }
 }

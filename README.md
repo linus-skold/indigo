@@ -11,9 +11,25 @@ indi emulates workspaces:
 - indi tracks the top-level windows of each monitor.
 - When you switch a workspace, indi hides the windows of the old workspace on that monitor.
 - Then indi shows the windows of the new workspace.
-- indi hides a window with `SetWindowPos(SWP_HIDEWINDOW)`. This keeps the minimized and maximized state.
+- indi hides a window with one of two methods. See "Hide methods".
 - New windows go to the active workspace of the monitor where they appear.
 - If you drag a window to another monitor, it joins the active workspace of that monitor.
+
+## Hide methods
+
+| Method | How | Effect |
+|---|---|---|
+| Cloak (default) | The shell COM interface `IApplicationView::SetCloak` | Instant. No hide or show animation. The window keeps its taskbar button. |
+| Hide (fallback) | `SetWindowPos(SWP_HIDEWINDOW)` | The DWM plays a hide and show animation. The taskbar button goes away. |
+
+- At start, indi connects to the shell (`CLSID_ImmersiveShell`, `IApplicationViewCollection`, `IApplicationView`). If this works, indi cloaks. If not, indi hides.
+- If a cloak call fails for one window, indi hides that window with the fallback. After 3 failures in a row, indi uses the fallback for all windows.
+- indi records the method of each hidden window in `hidden.json`. Exit and crash recovery undo the same method. A file without a method field means "hide".
+- Set the environment variable `INDI_NO_CLOAK` to force the fallback.
+- A cloaked window keeps its taskbar button. If you click it, or pick it with Alt+Tab, indi switches the monitor of that window to its workspace.
+- A cloak call goes to the shell, not to the app. A hung app does not block it. `indi.exe --selftest` shows this: a window of a hung thread cloaks in about 3 ms.
+- Risk: the cloak interface is undocumented. The vtable slots and the IIDs can change in a Windows update. indi was tested on Windows 11 build 26300 (IApplicationView `372E1D3B-38D3-42E4-A15B-8AB2B178F513`, IApplicationViewCollection `1841C6D7-4F9D-42C0-AF41-8747538F10E5`, SetCloak at vtable slot 12). If a Windows update breaks it, indi uses the fallback. Run `indi.exe --selftest` to check the cloak on a window that indi creates. It exits with code 0 if the test passes.
+- A cloaked window uses the same shell flag as a window on another native virtual desktop. If the shell uncloaks a window (for example when you switch the native desktop), indi sees EVENT_OBJECT_UNCLOAKED and cloaks the window again. This is not tested on a real desktop switch.
 
 ## Hotkeys
 
@@ -45,6 +61,7 @@ The tray menu shows each monitor and its active workspace. Use "Exit" to stop in
 ```
 cargo build --release
 cargo test
+target\release\indi.exe --selftest
 ```
 
 The binary is `target\release\indi.exe`.
@@ -53,9 +70,10 @@ The binary is `target\release\indi.exe`.
 
 - Some Intel graphics drivers use Ctrl+Alt+arrows for screen rotation. Then indi cannot register the prev/next hotkeys. indi logs this and continues.
 - A non-elevated indi cannot hide elevated windows. indi logs a warning. After 3 tries in 5 seconds, indi stops to hide that window and leaves it visible.
-- A hidden window leaves the taskbar. You can reach it only when you switch back.
+- With the fallback method, a hidden window leaves the taskbar. With the cloak method, the taskbar button stays.
+- After a switch to an empty workspace, indi moves the focus to the desktop, because a cloaked window can keep the keyboard focus.
 - Some apps show themselves again. indi hides them again (up to 3 tries in 5 seconds), but a window can flicker.
-- indi skips windows that are cloaked, for example on other native virtual desktops.
+- indi skips windows that other programs cloaked, for example on other native virtual desktops. It does not skip windows that indi cloaked.
 - Windows on a removed monitor go to the monitor where Windows puts them, on the active workspace.
 - Workspace state is not saved. After a restart, all windows are on workspace 1.
 - There is no tiling and no config file. Change the hotkeys in the source.
