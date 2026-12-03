@@ -132,6 +132,14 @@ target\release\indi.exe --selftest
 
 The binary is `target\release\indi.exe`.
 
+## Fullscreen windows and the focus
+
+- indi changes the foreground window only after a switch or a move that you start (hotkey, or a taskbar or Alt+Tab activation that indi follows). Retry, verify, late calls, display changes and new windows never change the focus.
+- After a switch on monitor A, indi focuses a window on A only if the foreground window is on A, is hidden by indi, or is the desktop. A window on another monitor keeps the focus. A window that covers its whole monitor (fullscreen, also borderless) on A keeps the focus too, unless indi hid it.
+- The desktop gets the focus only as the last resort, when the focus was on a window that indi just hid on that monitor and no visible window of the active workspace is left. The desktop is not fullscreen, so the taskbar can show then.
+- indi does not use `ITaskbarList2::MarkFullscreenWindow` on windows of other apps. This could be a later step if the taskbar still shows over a fullscreen window.
+- A fullscreen window without a title is not tracked (indi tracks only windows with a title). It stays visible on all workspaces of its monitor.
+
 ## Known limitations
 
 - Animation: the incoming picture can be old for a moment (the snapshot of the last visit, or a dark background if there is none). The live picture replaces it after the switch.

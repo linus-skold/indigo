@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -740,7 +741,9 @@ impl App {
                     shown = true;
                     show_window(h)
                 }
-                Action::Focus(h) => focus(h),
+                // The model names a window to focus, but the focus is decided after the whole user
+                // action (`focus_after_user_action`). A background change must never take the focus.
+                Action::Focus(_) => {}
             }
         }
         // Save again: a cloak can have fallen back to hide, and some windows are shown now.
@@ -1007,19 +1010,34 @@ impl App {
         }
     }
 
-    /// Keep the focus right after a switch: a cloaked window can keep the keyboard focus.
-    fn fix_focus_after_switch(&mut self, focused: bool) {
+    /// Decide and set the focus after a switch or a move that the USER started on `monitor`.
+    /// Background changes (retry, verify, late call, display change, new windows) never call this.
+    /// The foreground window of another monitor, and a window that covers its monitor, keep the
+    /// focus (the taskbar would show over a fullscreen window otherwise). See `util::focus_target`.
+    fn focus_after_user_action(&mut self, monitor: &str) {
         self.last_switch = Some(Instant::now());
-        if !focused {
-            let fg = unsafe { GetForegroundWindow() };
-            if self.model.is_hidden(id_of(fg)) {
-                unsafe {
-                    let _ = SetForegroundWindow(GetShellWindow());
-                }
-            }
+        let fgw = unsafe { GetForegroundWindow() };
+        let (mon, hidden, fullscreen, shell) = if fgw.0.is_null() {
+            (None, false, false, false)
+        } else {
+            let id = id_of(fgw);
+            let mon = self.model.monitor_of(id).map(str::to_string).or_else(|| monitor_of_window(fgw));
+            (mon, self.model.is_hidden(id), is_fullscreen(fgw), is_shell_window(fgw))
+        };
+        let info = (!fgw.0.is_null()).then_some(util::FgInfo { monitor: mon.as_deref(), hidden, fullscreen, shell });
+        let candidate = self
+            .model
+            .active_candidates(monitor)
+            .into_iter()
+            .find(|&w| is_visible(w) && unsafe { !IsIconic(hw(w)).as_bool() });
+        match util::focus_target(info, monitor, candidate) {
+            util::FocusTarget::Window(w) => focus(w),
+            util::FocusTarget::Shell => unsafe {
+                let _ = SetForegroundWindow(GetShellWindow());
+            },
+            util::FocusTarget::Nothing => {}
         }
     }
-
     /// Forget the windows that died. A workspace can disappear with them, so call this
     /// before any read of the numbers.
     fn prune_dead(&mut self) {
@@ -1053,15 +1071,10 @@ impl App {
             // Also when begin gave up: a late worker can still show the overlay.
             arm_anim_backstop();
         }
-        let mut focused = false;
-        self.apply(|m| {
-            let acts = m.switch(monitor, ws, &is_visible);
-            focused = acts.iter().any(|a| matches!(a, Action::Focus(_)));
-            acts
-        });
+        self.apply(|m| m.switch(monitor, ws, &is_visible));
         let changed = animating || before != self.model.active(monitor);
         if changed {
-            self.fix_focus_after_switch(focused);
+            self.focus_after_user_action(monitor);
         }
         if animating {
             // The windows are in place. The slide can start. The overlay hides the repaint.
@@ -1092,13 +1105,8 @@ impl App {
             animating = an.begin(&plan.monitor, geo, plan.from, plan.to, plan.dir);
             arm_anim_backstop();
         }
-        let mut focused = false;
-        self.apply(|m| {
-            let acts = m.move_to_neighbor(id, delta, &is_visible);
-            focused = acts.iter().any(|a| matches!(a, Action::Focus(_)));
-            acts
-        });
-        self.fix_focus_after_switch(focused);
+        self.apply(|m| m.move_to_neighbor(id, delta, &is_visible));
+        self.focus_after_user_action(&plan.monitor);
         // The windows of the two workspaces changed, so their snapshots are not right.
         self.invalidate_changed(before, self.window_loc(id));
         if let Some(an) = self.anim.as_mut() {
@@ -1134,6 +1142,8 @@ impl App {
                 self.apply(|m| m.move_window(id_of(fg), target, &is_visible));
                 // The snapshots of the two workspaces are not right any more.
                 self.invalidate_changed(before, self.window_loc(id_of(fg)));
+                // The moved window can be hidden now and have had the focus.
+                self.focus_after_user_action(&mon);
             }
             // No wrap: at the first or the last workspace nothing happens (no bounce).
             ID_PREV | ID_NEXT => {
@@ -1161,13 +1171,8 @@ impl App {
             if shown_despite_hide(id) {
                 arm_verify();
             }
-            let target = self.model.active_focus(&mon).filter(|&w| is_visible(w));
-            match target {
-                Some(w) => focus(w),
-                None => unsafe {
-                    let _ = SetForegroundWindow(GetShellWindow());
-                },
-            }
+            // The focus is on a hidden window: move it to a visible window of that monitor.
+            self.focus_after_user_action(&mon);
         }
     }
 
@@ -1194,6 +1199,42 @@ impl App {
             }
             _ => self.on_window_seen(h),
         }
+    }
+}
+
+/// Rectangle of a window without the invisible frame.
+fn window_bounds(h: HWND) -> Option<(i32, i32, i32, i32)> {
+    let mut r = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut c_void, size_of::<RECT>() as u32).is_ok()
+    };
+    if !ok {
+        unsafe { GetWindowRect(h, &mut r).ok()? };
+    }
+    Some((r.left, r.top, r.right, r.bottom))
+}
+
+/// True if the window covers its whole monitor (fullscreen, also a borderless one).
+fn is_fullscreen(h: HWND) -> bool {
+    let Some(b) = window_bounds(h) else { return false };
+    let hm = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
+    let Some(mi) = monitor_info(hm) else { return false };
+    let m = mi.monitorInfo.rcMonitor;
+    util::covers(b, (m.left, m.top, m.right, m.bottom))
+}
+
+/// True for the desktop and the taskbars.
+fn is_shell_window(h: HWND) -> bool {
+    unsafe {
+        if h == GetShellWindow() {
+            return true;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(h, &mut class).max(0) as usize;
+        matches!(
+            String::from_utf16_lossy(&class[..n]).as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        )
     }
 }
 
@@ -1541,6 +1582,7 @@ pub fn install_console_handler() {
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
     }
 }
+
 
 
 
