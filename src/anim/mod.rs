@@ -142,7 +142,8 @@ impl Animator {
         let (ack, ack_rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let w = self.worker(name);
-        w.cancel.store(true, Ordering::SeqCst); // an older begin that waits must stop
+        // The cancel flag of an older begin is not touched: a running slide holds it, and a
+        // retarget must not hide the overlay. A begin that timed out has set its own flag.
         w.cancel = cancel.clone();
         let args = BeginArgs { geo, from, to, watchdog, cancel: cancel.clone(), ack };
         if w.tx.send(Cmd::Begin(Box::new(args))).is_err() {
@@ -257,8 +258,12 @@ fn worker_main(rx: Receiver<Cmd>) {
                             let _ = ack.send(true);
                         }
                         Err(e) => {
-                            log::warn!("animation begin failed: {e}");
-                            st.finish();
+                            // A begin that was cancelled before it changed anything must not
+                            // touch a slide that runs.
+                            if e != CANCELLED {
+                                log::warn!("animation begin failed: {e}");
+                                st.finish();
+                            }
                             let _ = ack.send(false);
                         }
                     }
@@ -287,6 +292,9 @@ fn worker_main(rx: Receiver<Cmd>) {
     st.finish();
 }
 
+/// Error text of a begin that was cancelled before it changed anything.
+const CANCELLED: &str = "cancelled";
+
 impl State {
     fn key(&self, ws: usize) -> SnapKey {
         let g = self.gfx.as_ref();
@@ -294,7 +302,8 @@ impl State {
     }
 
     fn ensure(&mut self, geo: Geo) -> Result<(), String> {
-        if self.gfx.is_some() && self.geo.as_ref().is_some_and(|g| same_geo(g, &geo)) {
+        // A Gfx that lost its duplication (lock screen, UAC) is built again.
+        if self.gfx.as_ref().is_some_and(|g| g.has_dup()) && self.geo.as_ref().is_some_and(|g| same_geo(g, &geo)) {
             return Ok(());
         }
         self.finish();
@@ -329,7 +338,7 @@ impl State {
     }
     fn begin(&mut self, a: &BeginArgs) -> Result<(), String> {
         if a.cancel.load(Ordering::SeqCst) || ABORT_ALL.load(Ordering::SeqCst) {
-            return Err("cancelled".to_string());
+            return Err(CANCELLED.to_string());
         }
         // A retarget keeps the overlay, so keep the old animation while we check the geometry.
         if self.active.is_some() && !self.geo.as_ref().is_some_and(|g| same_geo(g, &a.geo)) {
@@ -379,10 +388,16 @@ impl State {
         let (o, n) = layer_offsets(g.w, dir, 0.0);
         g.present(o, n)?;
         if a.cancel.load(Ordering::SeqCst) || ABORT_ALL.load(Ordering::SeqCst) {
-            return Err("cancelled".to_string());
+            // A fresh begin has not shown the overlay yet. A retarget already changed the layers.
+            return Err(if fresh { CANCELLED } else { "aborted" }.to_string());
         }
         if fresh {
             g.show();
+            // The caller can have given up while we drew. Then remove the overlay at once.
+            if a.cancel.load(Ordering::SeqCst) || ABORT_ALL.load(Ordering::SeqCst) {
+                g.hide();
+                return Err(CANCELLED.to_string());
+            }
             // Wait for the next composition: after this the old picture is on screen.
             unsafe {
                 let _ = DwmFlush();

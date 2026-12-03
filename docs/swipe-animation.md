@@ -30,7 +30,7 @@ base. The animation is a cover on top of it.
    picture, it replaces the incoming layer under the moving content. This picture also becomes the
    snapshot of the new workspace.
 6. End. When the spring has settled and the live picture is in, the overlay is hidden. A watchdog
-   hides it 1.5 s after the start in any case.
+   hides it 1.5 s after the start in any case. The overlay windows belong to a separate owner thread (it only pumps messages), so a hide request works also if a render thread hangs.
 
 ## Retarget
 
@@ -57,7 +57,7 @@ the snapshots of the two workspaces. A display change drops all.
 | Mixed refresh rates | Each monitor has its own thread and its own vsync. The position comes from the clock. |
 | Protected content | It can be black in a snapshot. |
 | Failure | If a step fails or the answer is late, the instant switch runs and indi logs it once. |
-| Safety | `destroy_all` hides every overlay. It is called first in `restore_all_hidden` (tray Exit, `WM_ENDSESSION`, panic hook, fatal error, console handler). A display change resets all workers. A main thread timer (1.6 s) hides the overlays if a worker hangs. A panic of an animation thread only turns the animation off. The cloak logic and `hidden.json` did not change. |
+| Safety | `destroy_all` hides every overlay. It is called first in `restore_all_hidden` (tray Exit, `WM_ENDSESSION`, panic hook, fatal error, console handler). A display change resets all workers. A main thread timer (1.6 s, armed at every switch) hides the overlays if a worker hangs (the owner thread handles the request). After a lost capture (lock screen, UAC) the worker builds a new Gfx on the next switch. A panic of an animation thread only turns the animation off. The cloak logic and `hidden.json` did not change. |
 | Off switch | The environment variable `INDI_NO_ANIM`. |
 
 ## Flash analysis (not verified on screen)
