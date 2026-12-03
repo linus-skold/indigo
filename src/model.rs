@@ -126,13 +126,18 @@ impl Model {
     }
 
     /// Put a window on the active workspace of a monitor.
-    /// If the window is on another monitor, move it. If it is on this monitor, do nothing.
+    /// If the window is on another monitor, move it. If it is on this monitor, do nothing,
+    /// except for a window that is visible (not hidden) on an inactive workspace: move it to the active one.
     pub fn assign(&mut self, hwnd: Hwnd, monitor: &str) -> Vec<Action> {
         let Some(target) = self.index(monitor) else {
             return Vec::new();
         };
         match self.locate(hwnd) {
-            Some((mi, _, _)) if mi == target => return Vec::new(),
+            // Same monitor: stay, except a visible window on an inactive workspace.
+            // That window is not hidden, so it must belong to the active workspace.
+            Some((mi, si, _)) if mi == target && (si == self.monitors[mi].active || self.hidden.contains(&hwnd)) => {
+                return Vec::new();
+            }
             Some((mi, si, wi)) => {
                 self.monitors[mi].spaces[si].remove(wi);
             }
@@ -402,6 +407,21 @@ mod tests {
         assert!(!m.is_hidden(1));
         assert!(m.move_window(1, 3, &|_| false).is_empty());
         assert!(!m.is_hidden(1));
+    }
+
+    #[test]
+    fn visible_window_on_inactive_workspace_moves_to_active() {
+        let mut m = two();
+        m.assign(1, "A");
+        m.switch("A", 2, &|_| false); // window 1 not visible: not hidden
+        assert_eq!(m.workspace_of(1), Some(1));
+        assert!(m.assign(1, "A").is_empty());
+        assert_eq!(m.workspace_of(1), Some(2));
+        // A hidden window stays where it is.
+        m.assign(2, "A");
+        m.switch("A", 3, &up);
+        assert!(m.assign(2, "A").is_empty());
+        assert_eq!(m.workspace_of(2), Some(2));
     }
 
     #[test]

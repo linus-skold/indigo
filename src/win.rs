@@ -35,6 +35,7 @@ const WM_APP_EVENT: u32 = WM_APP + 2;
 const MENU_EXIT: usize = 1;
 const TIMER_VERIFY: usize = 1;
 const MAX_REHIDE: u32 = 3;
+const VERIFY_MS: u32 = 300;
 
 /// Mirror of the hidden windows. Exit paths, the panic hook and the console
 /// handler use this list. They run when the app state may be locked or gone.
@@ -53,6 +54,8 @@ struct App {
     overlay: Overlay,
     /// Per window: start of the try window and number of re-hides.
     rehide: HashMap<Hwnd, (Instant, u32)>,
+    /// Per window: time of the last hide that we posted.
+    last_hide: HashMap<Hwnd, Instant>,
 }
 
 fn hw(h: Hwnd) -> HWND {
@@ -81,17 +84,22 @@ fn lock_hidden() -> std::sync::MutexGuard<'static, Vec<HiddenEntry>> {
 
 /// Write the list of hidden windows (with PIDs) to the mirror and to hidden.json.
 fn sync_hidden(list: &[Hwnd]) {
+    // Keep the PID that we recorded when we first hid the window (HWND reuse).
+    let old = lock_hidden().clone();
     let entries: Vec<HiddenEntry> = list
         .iter()
-        .map(|&h| HiddenEntry { hwnd: h, pid: pid_of(hw(h)) })
+        .map(|&h| match old.iter().find(|e| e.hwnd == h) {
+            Some(e) => *e,
+            None => HiddenEntry { hwnd: h, pid: pid_of(hw(h)) },
+        })
         .collect();
     util::save_hidden(&entries);
     *lock_hidden() = entries;
 }
 
-/// Show a window only if the window still has the same owner process (HWND reuse).
+/// Show a window only if it has the recorded owner process (HWND reuse). A PID of 0 is never valid.
 fn same_window(e: &HiddenEntry) -> bool {
-    alive(e.hwnd) && (e.pid == 0 || pid_of(hw(e.hwnd)) == e.pid)
+    e.pid != 0 && alive(e.hwnd) && pid_of(hw(e.hwnd)) == e.pid
 }
 
 thread_local! {
@@ -132,7 +140,9 @@ fn set_visible(h: Hwnd, visible: bool) {
     }
     let _ = RECENT_SHOWN.try_with(|m| {
         if visible {
-            m.borrow_mut().insert(h, Instant::now());
+            let mut m = m.borrow_mut();
+            m.retain(|_, t| t.elapsed() < SHOW_GRACE);
+            m.insert(h, Instant::now());
         } else {
             m.borrow_mut().remove(&h);
         }
@@ -291,6 +301,7 @@ impl App {
             match a {
                 Action::Hide(h) => {
                     hid = true;
+                    self.last_hide.insert(h, Instant::now());
                     set_visible(h, false)
                 }
                 Action::Show(h) => set_visible(h, true),
@@ -302,7 +313,7 @@ impl App {
         }
         if hid {
             // Check later that the hide worked. Hides are asynchronous.
-            unsafe { SetTimer(Some(hw(MAIN_HWND.load(Ordering::SeqCst))), TIMER_VERIFY, 300, None) };
+            arm_verify();
         }
     }
 
@@ -319,6 +330,9 @@ impl App {
             if e.1 == MAX_REHIDE + 1 {
                 log::warn!("window {id:#x} does not stay hidden (elevated or self-showing): give up");
             }
+            // Hides are asynchronous and some can still wait in the queue of the app.
+            // Post a show first. The queue is FIFO, so the window ends visible.
+            set_visible(id, true);
             self.apply(|m| {
                 m.unmark_hidden(id);
                 Vec::new()
@@ -368,8 +382,10 @@ impl App {
         let id = id_of(h);
         if self.model.is_hidden(id) {
             // An app showed a window that we hid. Hide it again.
-            if unsafe { IsWindowVisible(h).as_bool() } {
-                self.rehide(id);
+            // Count only the timer checks. An event can be older than our hide.
+            let fresh = self.last_hide.get(&id).is_some_and(|t| t.elapsed() < Duration::from_millis(VERIFY_MS as u64));
+            if !fresh && unsafe { IsWindowVisible(h).as_bool() } {
+                arm_verify();
             }
             return;
         }
@@ -440,6 +456,7 @@ impl App {
                     Vec::new()
                 });
                 self.rehide.remove(&id);
+                self.last_hide.remove(&id);
             }
             EVENT_SYSTEM_FOREGROUND => {
                 self.on_window_seen(h);
@@ -471,6 +488,14 @@ fn with_app(f: impl FnOnce(&mut App)) -> bool {
         false
     })
     .unwrap_or(false)
+}
+
+/// Start the one-shot timer that checks that hidden windows are hidden.
+fn arm_verify() {
+    let main = MAIN_HWND.load(Ordering::SeqCst);
+    if main != 0 {
+        unsafe { SetTimer(Some(hw(main)), TIMER_VERIFY, VERIFY_MS, None) };
+    }
 }
 
 /// Post the work to the main window again, to run it after the current message.
@@ -524,7 +549,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             WM_TIMER if wp.0 == TIMER_VERIFY => {
                 let _ = KillTimer(Some(hwnd), TIMER_VERIFY);
-                with_app(|app| app.verify_hidden());
+                if !with_app(|app| app.verify_hidden()) {
+                    arm_verify();
+                }
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
@@ -644,7 +671,7 @@ pub fn run() -> windows::core::Result<()> {
         recover_from_file();
 
         let overlay = Overlay::new()?;
-        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new() }));
+        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new(), last_hide: HashMap::new() }));
         with_app(|app| app.refresh_monitors());
 
         register_hotkeys(hwnd);
