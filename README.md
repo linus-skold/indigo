@@ -1,6 +1,6 @@
 # indi
 
-indi gives each monitor its own set of 9 virtual workspaces on Windows 11.
+indi gives each monitor its own set of virtual workspaces on Windows 11. The workspaces are dynamic: a monitor starts with one, and you make more when you need them.
 A switch on one monitor does not change the other monitors.
 
 ## How it works
@@ -14,6 +14,16 @@ indi emulates workspaces:
 - indi hides a window with one of two methods. See "Hide methods".
 - New windows go to the active workspace of the monitor where they appear.
 - If you drag a window to another monitor, it joins the active workspace of that monitor.
+
+## Dynamic workspaces
+
+- Each monitor starts with one workspace. A new monitor (display change) also gets one.
+- Ctrl+Alt+Shift+Right moves the foreground window to the next workspace. If there is none, indi makes a new one at the end. Ctrl+Alt+Shift+Left does the same to the left: on the first workspace, it makes a new first workspace, and the numbers of the others go up by one.
+- The view follows the window. The slide runs in the direction of the move.
+- An empty workspace that is not active is removed at once (when you leave it, or after a move, or when its last window closes). The numbers close the gap. The last workspace and the active workspace are never removed.
+- Ctrl+Alt+Left and Ctrl+Alt+Right switch between existing workspaces only. They do not wrap. At the first or the last workspace, nothing happens (no bounce).
+- The number keys work for workspaces that exist. A number beyond the count does nothing.
+- The tray menu and the number box show "N / count".
 
 ## Hide methods
 
@@ -67,9 +77,10 @@ Self-tests:
 
 | Hotkey | Action |
 |---|---|
-| Win+Ctrl+Alt+1..9 | Switch to workspace N on the current monitor |
-| Win+Ctrl+Alt+Shift+1..9 | Move the foreground window to workspace N |
-| Ctrl+Alt+Left / Right | Previous / next workspace (wraps) |
+| Win+Ctrl+Alt+1..9 | Switch to workspace N on the current monitor (if it exists) |
+| Win+Ctrl+Alt+Shift+1..9 | Move the foreground window to workspace N (if it exists) |
+| Ctrl+Alt+Left / Right | Previous / next existing workspace (no wrap) |
+| Ctrl+Alt+Shift+Left / Right | Move the foreground window to the previous / next workspace (a new one at the end), and follow it |
 
 The current monitor is the monitor of the foreground window.
 If there is no usable foreground window, it is the monitor under the cursor.
@@ -109,7 +120,9 @@ The binary is `target\release\indi.exe`.
 - Animation: there is no trackpad gesture yet. The slide runs from a hotkey only.
 - Animation: the first stall of the compositor right after a switch can still delay the start of the slide. indi waits for the stall to end before the slide starts. This is not yet measured on all systems.
 
-- Some Intel graphics drivers use Ctrl+Alt+arrows for screen rotation. Then indi cannot register the prev/next hotkeys. indi logs this and continues.
+- Some Intel graphics drivers use Ctrl+Alt+arrows for screen rotation. Then indi cannot register the prev/next hotkeys. indi logs this and continues. Other apps can also use Ctrl+Alt+Shift+arrows. If the registration fails, indi logs it and continues.
+- The workspace numbers can change when a workspace is removed or added in front. The state of the workspaces is not saved.
+- The first slide into a new workspace shows a dark background for a moment, because there is no snapshot of it.
 - A non-elevated indi cannot hide elevated windows. indi logs a warning. After 3 tries in 5 seconds, indi stops to hide that window and leaves it visible.
 - With the fallback method, a hidden window leaves the taskbar. With the cloak method, the taskbar button stays.
 - After a switch to an empty workspace, indi moves the focus to the desktop, because a cloaked window can keep the keyboard focus.

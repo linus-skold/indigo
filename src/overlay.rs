@@ -8,7 +8,6 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-use crate::model::WORKSPACE_COUNT;
 
 const SHOW_MS: u32 = 800;
 const FADE_MS: u32 = 30;
@@ -18,7 +17,7 @@ const TIMER_HOLD: usize = 1;
 const TIMER_FADE: usize = 2;
 
 thread_local! {
-    static STATE: Cell<(usize, u8, u32)> = const { Cell::new((1, 0, 96)) };
+    static STATE: Cell<(usize, usize, u8, u32)> = const { Cell::new((1, 1, 0, 96)) };
 }
 
 pub struct Overlay {
@@ -58,7 +57,7 @@ impl Overlay {
     }
 
     /// Show the indicator centered on a monitor.
-    pub fn show(&self, monitor: HMONITOR, area: RECT, workspace: usize) {
+    pub fn show(&self, monitor: HMONITOR, area: RECT, workspace: usize, count: usize) {
         unsafe {
             let (mut dx, mut dy) = (96u32, 96u32);
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
@@ -66,7 +65,7 @@ impl Overlay {
             let h = 76 * dx as i32 / 96;
             let x = area.left + (area.right - area.left - w) / 2;
             let y = area.top + (area.bottom - area.top - h) / 2;
-            STATE.set((workspace, START_ALPHA, dx));
+            STATE.set((workspace, count, START_ALPHA, dx));
             let _ = KillTimer(Some(self.hwnd), TIMER_FADE);
             let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), START_ALPHA, LWA_ALPHA);
             let r = 18 * dx as i32 / 96;
@@ -100,13 +99,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let _ = KillTimer(Some(hwnd), TIMER_HOLD);
                     SetTimer(Some(hwnd), TIMER_FADE, FADE_MS, None);
                 } else if wp.0 == TIMER_FADE {
-                    let (ws, alpha, dpi) = STATE.get();
+                    let (ws, count, alpha, dpi) = STATE.get();
                     if alpha <= FADE_STEP {
                         let _ = KillTimer(Some(hwnd), TIMER_FADE);
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     } else {
                         let a = alpha - FADE_STEP;
-                        STATE.set((ws, a, dpi));
+                        STATE.set((ws, count, a, dpi));
                         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a, LWA_ALPHA);
                     }
                 }
@@ -119,7 +118,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 
 unsafe fn paint(hwnd: HWND) {
     unsafe {
-        let (ws, _, dpi) = STATE.get();
+        let (ws, count, _, dpi) = STATE.get();
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut rc = RECT::default();
@@ -146,7 +145,7 @@ unsafe fn paint(hwnd: HWND) {
         let old = SelectObject(hdc, font.into());
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-        let mut text: Vec<u16> = format!("{ws} / {WORKSPACE_COUNT}").encode_utf16().collect();
+        let mut text: Vec<u16> = format!("{ws} / {count}").encode_utf16().collect();
         DrawTextW(hdc, &mut text, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(hdc, old);
         let _ = DeleteObject(font.into());

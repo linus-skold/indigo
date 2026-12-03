@@ -21,7 +21,7 @@ use windows::core::{BOOL, IUnknown, PCWSTR, w};
 
 use crate::anim::{self, Animator, Geo};
 use crate::hide::{self, Backend, CloakError};
-use crate::model::{Action, Hwnd, Model, WORKSPACE_COUNT};
+use crate::model::{Action, Hwnd, Model};
 use crate::overlay::Overlay;
 use crate::util::{self, HiddenEntry, Method};
 
@@ -30,10 +30,16 @@ const BASE_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_CONTROL.0
 // No MOD_WIN: the shell uses Win+arrow for window snapping and wins.
 const NAV_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
 const MOVE_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(BASE_MODS.0 | MOD_SHIFT.0);
+// Move the foreground window to the previous or next workspace (a new one at the end).
+const NAV_MOVE_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(NAV_MODS.0 | MOD_SHIFT.0);
 const ID_SWITCH: i32 = 100; // + workspace number
 const ID_MOVE: i32 = 200; // + workspace number
 const ID_PREV: i32 = 300;
 const ID_NEXT: i32 = 301;
+const ID_MOVE_PREV: i32 = 302;
+const ID_MOVE_NEXT: i32 = 303;
+/// Number keys 1..=9 are registered. A key beyond the number of workspaces does nothing.
+const NUMBER_KEYS: i32 = 9;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_APP_EVENT: u32 = WM_APP + 2;
@@ -547,6 +553,12 @@ impl App {
     fn apply(&mut self, f: impl FnOnce(&mut Model) -> Vec<Action>) {
         let before = self.model.hidden_windows();
         let actions = f(&mut self.model);
+        // Removed workspaces: forget their snapshots.
+        if let Some(an) = self.anim.as_mut() {
+            for (mon, ws) in self.model.take_removed() {
+                an.invalidate(&mon, Some(ws));
+            }
+        }
         let after = self.model.hidden_windows();
         if actions.is_empty() {
             if before != after {
@@ -694,7 +706,7 @@ impl App {
 
     /// Monitor and workspace of a tracked window.
     fn window_loc(&self, id: Hwnd) -> Option<(String, usize)> {
-        Some((self.model.monitor_of(id)?.to_string(), self.model.workspace_of(id)?))
+        Some((self.model.monitor_of(id)?.to_string(), self.model.workspace_id_of(id)?))
     }
 
     /// A window opened, closed or moved to another place: the snapshots of the old and the new
@@ -751,19 +763,45 @@ impl App {
         }
     }
 
+    /// Show the number box when there is no slide.
+    fn show_indicator(&mut self, monitor: &str) {
+        if let (Some(n), Some((hm, area))) = (self.model.active(monitor), find_monitor(monitor)) {
+            self.overlay.show(hm, area, n, self.model.workspace_count(monitor));
+        }
+    }
+
+    /// Keep the focus right after a switch: a cloaked window can keep the keyboard focus.
+    fn fix_focus_after_switch(&mut self, focused: bool) {
+        self.last_switch = Some(Instant::now());
+        if !focused {
+            let fg = unsafe { GetForegroundWindow() };
+            if self.model.is_hidden(id_of(fg)) {
+                unsafe {
+                    let _ = SetForegroundWindow(GetShellWindow());
+                }
+            }
+        }
+    }
+
     fn switch(&mut self, monitor: &str, ws: usize) {
         for h in self.model.prune(alive) {
             log::info!("window {h:#x} died");
         }
         let before = self.model.active(monitor);
+        let count = self.model.workspace_count(monitor);
         // Slide animation: the overlay must cover the screen BEFORE any window changes.
         let mut animating = false;
-        if let (Some(an), Some(from), Some(geo)) = (self.anim.as_mut(), before, monitor_geo(monitor))
-            && from != ws
-            && (1..=WORKSPACE_COUNT).contains(&ws)
+        if let (Some(an), Some(from), Some(geo), Some(from_id), Some(to_id)) = (
+            self.anim.as_mut(),
+            before,
+            monitor_geo(monitor),
+            self.model.active_id(monitor),
+            self.model.workspace_id(monitor, ws),
+        ) && from != ws
+            && (1..=count).contains(&ws)
             && self.model.window_count(monitor, from) + self.model.window_count(monitor, ws) > 0
         {
-            animating = an.begin(monitor, geo, from, ws);
+            animating = an.begin(monitor, geo, from_id, to_id, anim::spring::direction(from, ws));
             // Also when begin gave up: a late worker can still show the overlay.
             arm_anim_backstop();
         }
@@ -773,52 +811,83 @@ impl App {
             focused = acts.iter().any(|a| matches!(a, Action::Focus(_)));
             acts
         });
-        if self.model.active(monitor) != before {
-            self.last_switch = Some(Instant::now());
-            // A cloaked window can keep the keyboard focus. Move the focus to the desktop.
-            if !focused {
-                let fg = unsafe { GetForegroundWindow() };
-                if self.model.is_hidden(id_of(fg)) {
-                    unsafe {
-                        let _ = SetForegroundWindow(GetShellWindow());
-                    }
-                }
-            }
+        let changed = animating || before != self.model.active(monitor);
+        if changed {
+            self.fix_focus_after_switch(focused);
         }
         if animating {
             // The windows are in place. The slide can start. The overlay hides the repaint.
             if let Some(an) = self.anim.as_mut() {
                 an.switch_done(monitor);
             }
-        } else if self.model.active(monitor) != before
-            && let Some((hm, area)) = find_monitor(monitor)
-        {
-            self.overlay.show(hm, area, ws);
-        }
-    }
-    fn on_hotkey(&mut self, id: i32) {
-        let Some(mon) = self.current_monitor() else { return };
-        let active = self.model.active(&mon).unwrap_or(1);
-        let n = WORKSPACE_COUNT as i32;
-        match id {
-            i if (ID_SWITCH + 1..=ID_SWITCH + n).contains(&i) => self.switch(&mon, (i - ID_SWITCH) as usize),
-            i if (ID_MOVE + 1..=ID_MOVE + n).contains(&i) => {
-                let fg = unsafe { GetForegroundWindow() };
-                let target = (i - ID_MOVE) as usize;
-                let from = self.model.workspace_of(id_of(fg));
-                self.apply(|m| m.move_window(id_of(fg), target, &is_visible));
-                // The snapshots of the two workspaces are not right any more.
-                if let Some(an) = self.anim.as_mut() {
-                    an.invalidate(&mon, Some(target));
-                    an.invalidate(&mon, from);
-                }
-            }
-            ID_PREV => self.switch(&mon, (active + WORKSPACE_COUNT - 2) % WORKSPACE_COUNT + 1),
-            ID_NEXT => self.switch(&mon, active % WORKSPACE_COUNT + 1),
-            _ => {}
+        } else if changed {
+            self.show_indicator(monitor);
         }
     }
 
+    /// Move the foreground window to the previous or next workspace of its monitor. A new
+    /// workspace is made at the end. The view follows the window, with a slide.
+    fn move_to_neighbor(&mut self, delta: i32) {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            return;
+        }
+        self.on_window_seen(fg);
+        let id = id_of(fg);
+        let Some(plan) = self.model.neighbor_plan(id, delta) else { return };
+        let before = self.window_loc(id);
+        let mut animating = false;
+        if let (Some(an), Some(geo)) = (self.anim.as_mut(), monitor_geo(&plan.monitor)) {
+            animating = an.begin(&plan.monitor, geo, plan.from, plan.to, plan.dir);
+            arm_anim_backstop();
+        }
+        let mut focused = false;
+        self.apply(|m| {
+            let acts = m.move_to_neighbor(id, delta, &is_visible);
+            focused = acts.iter().any(|a| matches!(a, Action::Focus(_)));
+            acts
+        });
+        self.fix_focus_after_switch(focused);
+        // The windows of the two workspaces changed, so their snapshots are not right.
+        self.invalidate_changed(before, self.window_loc(id));
+        if let Some(an) = self.anim.as_mut() {
+            if let Some(to) = self.model.workspace_id_of(id) {
+                an.invalidate(&plan.monitor, Some(to));
+            }
+            if animating {
+                an.switch_done(&plan.monitor);
+            }
+        }
+        if !animating {
+            self.show_indicator(&plan.monitor);
+        }
+    }
+
+    fn on_hotkey(&mut self, id: i32) {
+        // The move to a neighbor uses the foreground window and its own monitor.
+        if id == ID_MOVE_PREV || id == ID_MOVE_NEXT {
+            self.move_to_neighbor(if id == ID_MOVE_PREV { -1 } else { 1 });
+            return;
+        }
+        let Some(mon) = self.current_monitor() else { return };
+        let active = self.model.active(&mon).unwrap_or(1);
+        let count = self.model.workspace_count(&mon);
+        match id {
+            i if (ID_SWITCH + 1..=ID_SWITCH + NUMBER_KEYS).contains(&i) => self.switch(&mon, (i - ID_SWITCH) as usize),
+            i if (ID_MOVE + 1..=ID_MOVE + NUMBER_KEYS).contains(&i) => {
+                let fg = unsafe { GetForegroundWindow() };
+                let target = (i - ID_MOVE) as usize;
+                let before = self.window_loc(id_of(fg));
+                self.apply(|m| m.move_window(id_of(fg), target, &is_visible));
+                // The snapshots of the two workspaces are not right any more.
+                self.invalidate_changed(before, self.window_loc(id_of(fg)));
+            }
+            // No wrap: at the first or the last workspace nothing happens (no bounce).
+            ID_PREV if active > 1 => self.switch(&mon, active - 1),
+            ID_NEXT if active < count => self.switch(&mon, active + 1),
+            _ => {}
+        }
+    }
     /// A window that we hid became the foreground window. If the user did this (taskbar
     /// click, Alt+Tab), switch to its workspace. If an app did this, keep the window hidden
     /// and move the focus to a visible window. The focus must never stay on an invisible window.
@@ -1046,7 +1115,7 @@ fn show_menu(hwnd: HWND) {
     with_app(|app| {
         for m in app.model.monitor_ids() {
             let n = app.model.active(&m).unwrap_or(1);
-            lines.push(format!("{}: workspace {n} / {WORKSPACE_COUNT}", m.trim_start_matches(r"\\.\")));
+            lines.push(format!("{}: workspace {n} / {}", m.trim_start_matches(r"\\.\"), app.model.workspace_count(&m)));
         }
     });
     unsafe {
@@ -1144,11 +1213,13 @@ fn register_hotkeys(hwnd: HWND) {
             log::error!("cannot register hotkey {name}: {e}");
         }
     };
-    for n in 1..=WORKSPACE_COUNT as u32 {
+    for n in 1..=NUMBER_KEYS as u32 {
         let vk = 0x30 + n; // '1'..'9'
         reg(ID_SWITCH + n as i32, BASE_MODS, vk, &format!("switch {n}"));
         reg(ID_MOVE + n as i32, MOVE_MODS, vk, &format!("move {n}"));
     }
+    reg(ID_MOVE_PREV, NAV_MOVE_MODS, VK_LEFT.0 as u32, "move to previous");
+    reg(ID_MOVE_NEXT, NAV_MOVE_MODS, VK_RIGHT.0 as u32, "move to next");
     reg(ID_PREV, NAV_MODS, VK_LEFT.0 as u32, "previous");
     reg(ID_NEXT, NAV_MODS, VK_RIGHT.0 as u32, "next");
 }
@@ -1193,5 +1264,3 @@ pub fn install_console_handler() {
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
     }
 }
-
-

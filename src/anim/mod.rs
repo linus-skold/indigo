@@ -68,8 +68,11 @@ pub struct Geo {
 
 struct BeginArgs {
     geo: Geo,
+    /// Stable workspace ids (the keys of the snapshots).
     from: usize,
     to: usize,
+    /// +1: the new workspace is to the right (the content moves left), -1: to the left.
+    dir: i32,
     watchdog: Duration,
     cancel: Arc<AtomicBool>,
     ack: Sender<bool>,
@@ -131,11 +134,11 @@ impl Animator {
     /// Cover the work area of a monitor with the old picture. It returns when the overlay is on
     /// screen. Only then may the caller switch the windows. Returns false if the caller must do
     /// the instant switch.
-    pub fn begin(&mut self, name: &str, geo: Geo, from: usize, to: usize) -> bool {
-        self.begin_ex(name, geo, from, to, Duration::from_millis(WATCHDOG_MS))
+    pub fn begin(&mut self, name: &str, geo: Geo, from: usize, to: usize, dir: i32) -> bool {
+        self.begin_ex(name, geo, from, to, dir, Duration::from_millis(WATCHDOG_MS))
     }
 
-    pub fn begin_ex(&mut self, name: &str, geo: Geo, from: usize, to: usize, watchdog: Duration) -> bool {
+    pub fn begin_ex(&mut self, name: &str, geo: Geo, from: usize, to: usize, dir: i32, watchdog: Duration) -> bool {
         if !self.enabled || ABORT_ALL.load(Ordering::SeqCst) {
             return false;
         }
@@ -145,7 +148,7 @@ impl Animator {
         // The cancel flag of an older begin is not touched: a running slide holds it, and a
         // retarget must not hide the overlay. A begin that timed out has set its own flag.
         w.cancel = cancel.clone();
-        let args = BeginArgs { geo, from, to, watchdog, cancel: cancel.clone(), ack };
+        let args = BeginArgs { geo, from, to, dir, watchdog, cancel: cancel.clone(), ack };
         if w.tx.send(Cmd::Begin(Box::new(args))).is_err() {
             return false;
         }
@@ -354,7 +357,7 @@ impl State {
             return Err("no desktop picture".to_string());
         }
         let now = Instant::now();
-        let dir = direction(a.from, a.to);
+        let dir = a.dir;
         if dir == 0 {
             return Err("same workspace".to_string());
         }
@@ -555,7 +558,7 @@ pub fn selftest(say: &mut dyn FnMut(String)) -> bool {
         let t0 = Instant::now();
         an.warm("selftest", geo);
         std::thread::sleep(Duration::from_millis(800)); // the warm-up makes the device and the capture
-        let began = an.begin("selftest", geo, 1, 2);
+        let began = an.begin("selftest", geo, 1, 2, 1);
         let cover = t0.elapsed();
         say(format!("B: begin={began} (includes the first warm-up) in {cover:?}"));
         ok &= began;
@@ -606,7 +609,7 @@ pub fn selftest(say: &mut dyn FnMut(String)) -> bool {
 
         // C. Watchdog: no switch_done, so the slide waits. The watchdog (400 ms here) must remove the overlay.
         let t2 = Instant::now();
-        let began = an.begin_ex("selftest", geo, 2, 3, Duration::from_millis(400));
+        let began = an.begin_ex("selftest", geo, 2, 3, 1, Duration::from_millis(400));
         ok &= began;
         if began {
             let end = Instant::now() + Duration::from_millis(1500);
@@ -621,7 +624,7 @@ pub fn selftest(say: &mut dyn FnMut(String)) -> bool {
         let _ = last_stats();
 
         // D. Hide from outside (exit paths and the main thread backstop).
-        let began = an.begin_ex("selftest", geo, 3, 4, Duration::from_millis(1500));
+        let began = an.begin_ex("selftest", geo, 3, 4, 1, Duration::from_millis(1500));
         ok &= began;
         if began {
             let shown = any_overlay_visible();
