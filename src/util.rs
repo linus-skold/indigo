@@ -79,14 +79,24 @@ fn hidden_path() -> PathBuf {
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn save_hidden(entries: &[HiddenEntry]) {
+    try_save_hidden(entries);
+}
+
+/// Same as `save_hidden`. It returns true only if the file was written.
+pub fn try_save_hidden(entries: &[HiddenEntry]) -> bool {
     let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match serde_json::to_string(entries) {
         Ok(s) => {
             if let Err(e) = fs::write(hidden_path(), s) {
                 log::error!("cannot write hidden.json: {e}");
+                return false;
             }
+            true
         }
-        Err(e) => log::error!("cannot encode hidden.json: {e}"),
+        Err(e) => {
+            log::error!("cannot encode hidden.json: {e}");
+            false
+        }
     }
 }
 
@@ -97,11 +107,11 @@ pub fn load_hidden() -> Vec<HiddenEntry> {
         .unwrap_or_default()
 }
 
-/// Add the legacy entries to the current entries. An entry of the current list wins for the same HWND.
+/// Add the legacy entries to the current entries. An entry of the current list wins for the same HWND and PID.
 pub fn merge_legacy(current: Vec<HiddenEntry>, legacy: Vec<HiddenEntry>) -> Vec<HiddenEntry> {
     let mut all = current;
     for e in legacy {
-        if !all.iter().any(|c| c.hwnd == e.hwnd) {
+        if !all.iter().any(|c| c.hwnd == e.hwnd && c.pid == e.pid) {
             all.push(e);
         }
     }
@@ -119,7 +129,10 @@ pub fn migrate_legacy_hidden() {
         log::error!("cannot read legacy hidden.json: the file stays");
         return;
     };
-    save_hidden(&merge_legacy(load_hidden(), legacy));
+    if !try_save_hidden(&merge_legacy(load_hidden(), legacy)) {
+        log::error!("cannot save the merged hidden.json: the legacy file stays");
+        return;
+    }
     if let Err(e) = fs::remove_file(&legacy_path) {
         log::error!("cannot remove legacy hidden.json: {e}");
     }
@@ -388,8 +401,9 @@ mod tests {
     #[test]
     fn legacy_entries_are_added_and_current_entries_win() {
         let e = |hwnd, pid| HiddenEntry { hwnd, pid, method: Method::Hide, tab_removed: false };
-        let v = merge_legacy(vec![e(1, 10)], vec![e(1, 99), e(2, 20)]);
-        assert_eq!(v, vec![e(1, 10), e(2, 20)]);
+        // Same HWND and PID: the current entry wins. Same HWND, other PID: both stay.
+        let v = merge_legacy(vec![e(1, 10)], vec![e(1, 10), e(1, 99), e(2, 20)]);
+        assert_eq!(v, vec![e(1, 10), e(1, 99), e(2, 20)]);
     }
 
     #[test]
