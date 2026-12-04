@@ -117,7 +117,7 @@ impl Animator {
         self.workers.entry(name.to_string()).or_insert_with(|| {
             let (tx, rx) = channel();
             let join = std::thread::Builder::new()
-                .name(format!("indi-anim {name}"))
+                .name(format!("indigo-anim {name}"))
                 .spawn(move || worker_main(rx))
                 .expect("spawn animation thread");
             Worker { tx, cancel: Arc::new(AtomicBool::new(false)), _join: join }
@@ -480,7 +480,7 @@ impl State {
     }
 }
 
-// ---- Self-test (used by `indi.exe --selftest`). It uses only windows that indi creates. ----
+// ---- Self-test (used by `indigo.exe --selftest`). It uses only windows that indigo creates. ----
 
 pub fn selftest(say: &mut dyn FnMut(String)) -> bool {
     use windows::Win32::Graphics::Gdi::*;
@@ -543,7 +543,7 @@ pub fn selftest(say: &mut dyn FnMut(String)) -> bool {
         let test = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             windows::core::w!("STATIC"),
-            windows::core::w!("indi anim test window"),
+            windows::core::w!("indigo anim test window"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             geo.work.left + 80,
             geo.work.top + 80,

@@ -398,7 +398,7 @@ pub fn hide_all_overlays() {
 // draw into the swap chains, but they own no window. A hung render thread can then not stop a
 // hide request: the owner thread handles it.
 
-const OVERLAY_CLASS: &str = "indi_anim_overlay";
+const OVERLAY_CLASS: &str = "indigo_anim_overlay";
 const WM_OWNER: u32 = WM_APP + 7;
 
 enum OwnerCmd {
@@ -419,7 +419,7 @@ fn owner_send(cmd: OwnerCmd) -> Result<(), String> {
         let (tx, rx) = std::sync::mpsc::channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u32>();
         std::thread::Builder::new()
-            .name("indi-anim-overlay-owner".to_string())
+            .name("indigo-anim-overlay-owner".to_string())
             .spawn(move || owner_main(rx, ready_tx))
             .map_err(err("spawn overlay owner"))?;
         let tid = ready_rx.recv_timeout(std::time::Duration::from_secs(2)).map_err(err("overlay owner start"))?;
@@ -476,13 +476,13 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
 fn create_overlay(work: RECT) -> Result<HWND, String> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).map_err(err("GetModuleHandleW"))?.into();
-        let class = w!("indi_anim_overlay"); // same text as OVERLAY_CLASS
+        let class = w!("indigo_anim_overlay"); // same text as OVERLAY_CLASS
         let wc = WNDCLASSW { lpfnWndProc: Some(overlay_proc), hInstance: hinst, lpszClassName: class, ..Default::default() };
         RegisterClassW(&wc); // fails if the class exists: that is fine
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             class,
-            w!("indi animation"),
+            w!("indigo animation"),
             WS_POPUP,
             work.left,
             work.top,

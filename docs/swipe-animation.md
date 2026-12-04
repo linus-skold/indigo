@@ -56,9 +56,9 @@ the snapshots of the two workspaces. A display change drops all.
 | Multi-monitor and DPI | One worker for each monitor. All sizes are physical pixels (per-monitor DPI v2). Only the work area slides, so the taskbar stays. |
 | Mixed refresh rates | Each monitor has its own thread and its own vsync. The position comes from the clock. |
 | Protected content | It can be black in a snapshot. |
-| Failure | If a step fails or the answer is late, the instant switch runs and indi logs it once. |
+| Failure | If a step fails or the answer is late, the instant switch runs and indigo logs it once. |
 | Safety | `destroy_all` hides every overlay. It is called first in `restore_all_hidden` (tray Exit, `WM_ENDSESSION`, panic hook, fatal error, console handler). A display change resets all workers. A main thread timer (1.6 s, armed at every switch) hides the overlays if a worker hangs (the owner thread handles the request). After a lost capture (lock screen, UAC) the worker builds a new Gfx on the next switch. A panic of an animation thread only turns the animation off. The cloak logic and `hidden.json` did not change. |
-| Off switch | The environment variable `INDI_NO_ANIM`. |
+| Off switch | The environment variable `INDIGO_NO_ANIM`. |
 
 ## Flash analysis (not verified on screen)
 
@@ -70,7 +70,7 @@ The cause of the flash in the first cloak build was not observed by the agent. T
 - The "N / 9" box appeared and faded at the same time.
 - Windows that are uncloaked paint again, and the focus changes at the same time.
 
-With the animation, the overlay covers all of this. Without it (`INDI_NO_ANIM`), only the first
+With the animation, the overlay covers all of this. Without it (`INDIGO_NO_ANIM`), only the first
 change is fixed.
 
 ## Module layout

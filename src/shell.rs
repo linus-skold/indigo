@@ -136,7 +136,7 @@ fn send(job: Job) -> bool {
     for _ in 0..2 {
         if g.is_none() {
             let (tx, rx) = channel();
-            if std::thread::Builder::new().name("indi-shell-com".to_string()).spawn(move || worker(rx)).is_err() {
+            if std::thread::Builder::new().name("indigo-shell-com".to_string()).spawn(move || worker(rx)).is_err() {
                 return false;
             }
             *g = Some(tx);

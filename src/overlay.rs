@@ -28,7 +28,7 @@ impl Overlay {
     pub fn new() -> windows::core::Result<Self> {
         unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
-            let class = w!("indi_overlay");
+            let class = w!("indigo_overlay");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(proc),
                 hInstance: hinst,
@@ -40,7 +40,7 @@ impl Overlay {
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 class,
-                w!("indi"),
+                w!("indigo"),
                 WS_POPUP,
                 0,
                 0,
