@@ -477,6 +477,13 @@ unsafe fn draw_cards(hdc: HDC, v: &View) {
                         ..Default::default()
                     };
                     StretchDIBits(hdc, d.x, d.y, d.w, d.h, 0, 0, t.w, t.h, Some(t.bgra.as_ptr() as *const _), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                    if card.trailing && card.windows.is_empty() {
+                        // The label goes over the picture, on a band that keeps it readable.
+                        let bh = s(36).min(inner.thumb.h);
+                        let band = R { x: inner.thumb.x, y: inner.thumb.y + (inner.thumb.h - bh) / 2, w: inner.thumb.w, h: bh };
+                        fill(hdc, band, PLACEHOLDER);
+                        text(hdc, "+  New workspace", band, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
                 }
                 None => {
                     fill(hdc, inner.thumb, PLACEHOLDER);

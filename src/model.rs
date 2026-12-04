@@ -922,6 +922,75 @@ mod tests {
     }
 
     #[test]
+    fn leaving_an_empty_middle_workspace_for_the_trailing_one() {
+        let mut m = layout_a(&[&[1], &[2]]);
+        m.remove(1); // workspace 1 is empty and active, in the middle
+        assert_eq!(m.workspace_count("A"), 3);
+        m.switch("A", 3, &up);
+        // The empty middle workspace goes. The trailing one stays and is active.
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.active("A"), Some(2));
+        assert_eq!(m.window_count("A", 1), 1);
+        assert_invariant(&m, "A");
+        // Leave the active empty last workspace for the one with the window: it stays.
+        m.switch("A", 1, &up);
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_invariant(&m, "A");
+    }
+
+    #[test]
+    fn random_operations_keep_the_invariant() {
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let names = ["A", "B", "C"];
+        let mut m = Model::new();
+        let mut mons: Vec<String> = vec!["A".into(), "B".into()];
+        m.set_monitors(&mons);
+        for step in 0..600 {
+            let hw = 1 + next(12) as Hwnd;
+            let mon = names[next(3) as usize];
+            match next(7) {
+                0 | 1 => {
+                    m.assign(hw, mon);
+                }
+                2 => {
+                    m.remove(hw);
+                }
+                3 => {
+                    let n = 1 + next(5) as usize;
+                    m.switch(mon, n, &up);
+                }
+                4 => {
+                    let delta = if next(2) == 0 { -1 } else { 1 };
+                    m.move_to_neighbor(hw, delta, &up);
+                }
+                5 => {
+                    let n = 1 + next(5) as usize;
+                    m.move_window(hw, n, &up);
+                }
+                _ => {
+                    mons = names.iter().filter(|_| next(3) != 0).map(|s| s.to_string()).collect();
+                    if mons.is_empty() {
+                        mons.push("A".into());
+                    }
+                    m.set_monitors(&mons);
+                }
+            }
+            let tracked = m.tracked_windows();
+            let unique: HashSet<Hwnd> = tracked.iter().copied().collect();
+            assert_eq!(tracked.len(), unique.len(), "step {step}: a window is twice in the model");
+            assert!(m.hidden_windows().iter().all(|w| unique.contains(w)), "step {step}: hidden window is not tracked");
+            for id in m.monitor_ids() {
+                assert_invariant(&m, &id);
+            }
+            m.take_removed();
+        }
+    }
+
+    #[test]
     fn next_from_the_last_occupied_goes_to_the_trailing_workspace() {
         let m = layout_a(&[&[1], &[2]]);
         let count = m.workspace_count("A");

@@ -718,8 +718,8 @@ impl App {
         let before = self.model.hidden_windows();
         let actions = f(&mut self.model);
         // Removed workspaces: forget their snapshots.
-        if let Some(an) = self.anim.as_mut() {
-            for (mon, ws) in self.model.take_removed() {
+        for (mon, ws) in self.model.take_removed() {
+            if let Some(an) = self.anim.as_mut() {
                 an.invalidate(&mon, Some(ws));
             }
         }
@@ -1063,8 +1063,8 @@ impl App {
         for h in self.model.prune(alive) {
             log::info!("window {h:#x} died");
         }
-        if let Some(an) = self.anim.as_mut() {
-            for (mon, ws) in self.model.take_removed() {
+        for (mon, ws) in self.model.take_removed() {
+            if let Some(an) = self.anim.as_mut() {
                 an.invalidate(&mon, Some(ws));
             }
         }
