@@ -181,7 +181,7 @@ pub fn selftest() -> (bool, String) {
         let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("STATIC"),
-            w!("indi selftest window"),
+            w!("indigo selftest window"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             100,
             100,
@@ -268,7 +268,7 @@ pub fn selftest() -> (bool, String) {
             let h = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
-                w!("indi selftest hung window"),
+                w!("indigo selftest hung window"),
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                 150,
                 150,
@@ -319,12 +319,12 @@ pub fn selftest() -> (bool, String) {
         }
         let _ = th.join();
 
-        // Taskbar button: DeleteTab and AddTab on a window that indi created. The result can only be
+        // Taskbar button: DeleteTab and AddTab on a window that indigo created. The result can only be
         // checked by the HRESULT. ITaskbarList has no call that reads the state of a button.
         match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("STATIC"),
-            w!("indi selftest tab window"),
+            w!("indigo selftest tab window"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             120,
             120,

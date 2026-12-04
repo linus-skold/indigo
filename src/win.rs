@@ -88,7 +88,7 @@ struct App {
     last_switch: Option<Instant>,
     /// Per monitor: time of the last automatic switch (focus on a hidden window).
     last_auto: HashMap<String, Instant>,
-    /// The slide animation. None if INDI_NO_ANIM is set.
+    /// The slide animation. None if INDIGO_NO_ANIM is set.
     anim: Option<Animator>,
     /// Retry state of the pending windows.
     backoff: HashMap<Hwnd, Backoff>,
@@ -119,7 +119,7 @@ static METHODS: Mutex<Vec<(Hwnd, Method)>> = Mutex::new(Vec::new());
 /// Windows that must be uncloaked but are not (the uncloak failed, or the window is on
 /// another native desktop). They stay in hidden.json and in the mirror. A timer retries them.
 static PENDING: Mutex<Vec<Hwnd>> = Mutex::new(Vec::new());
-/// Windows whose taskbar button indi removed (DeleteTab), or is about to remove. Every restore
+/// Windows whose taskbar button indigo removed (DeleteTab), or is about to remove. Every restore
 /// path must add the button again (AddTab).
 static TABS: Mutex<Vec<Hwnd>> = Mutex::new(Vec::new());
 /// False if the cloak backend does not work. Then all hides use SWP_HIDEWINDOW.
@@ -457,7 +457,7 @@ fn restore_entries(entries: Vec<HiddenEntry>, tab_only: Vec<Hwnd>, budget: Durat
     let results: std::sync::Arc<Mutex<Vec<Hwnd>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let (list, only, done) = (need.clone(), tab_only.clone(), results.clone());
-    let spawned = std::thread::Builder::new().name("indi-restore".to_string()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("indigo-restore".to_string()).spawn(move || {
         let mut backend: Option<Backend> = None;
         let mut backend_tried = false;
         let mut tabs: Option<ITaskbarList> = None;
@@ -1414,7 +1414,7 @@ fn add_tray(hwnd: HWND) {
     unsafe {
         nid.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
     }
-    for (i, c) in "indi".encode_utf16().enumerate() {
+    for (i, c) in "indigo".encode_utf16().enumerate() {
         nid.szTip[i] = c;
     }
     unsafe {
@@ -1461,13 +1461,13 @@ fn show_menu(hwnd: HWND) {
 pub fn run() -> windows::core::Result<()> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("indi_main");
+        let class = w!("indigo_main");
         let wc = WNDCLASSW { lpfnWndProc: Some(main_proc), hInstance: hinst, lpszClassName: class, ..Default::default() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("indi"),
+            w!("indigo"),
             WINDOW_STYLE(0),
             0,
             0,
@@ -1486,8 +1486,8 @@ pub fn run() -> windows::core::Result<()> {
 
         let overlay = Overlay::new()?;
         APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new(), last_hide: HashMap::new(), last_switch: None, last_auto: HashMap::new(), anim: None, backoff: HashMap::new() }));
-        if std::env::var_os("INDI_NO_ANIM").is_some() {
-            log::info!("animation: off (INDI_NO_ANIM is set)");
+        if std::env::var_os("INDIGO_NO_ANIM").is_some() {
+            log::info!("animation: off (INDIGO_NO_ANIM is set)");
         } else {
             with_app(|app| app.anim = Some(Animator::new()));
         }
@@ -1512,8 +1512,8 @@ pub fn run() -> windows::core::Result<()> {
 
 /// Choose the hide method at startup. Cloak if the shell backend works, else SWP_HIDEWINDOW.
 fn init_cloak() {
-    if std::env::var_os("INDI_NO_CLOAK").is_some() {
-        log::info!("hide method: hide (INDI_NO_CLOAK is set)");
+    if std::env::var_os("INDIGO_NO_CLOAK").is_some() {
+        log::info!("hide method: hide (INDIGO_NO_CLOAK is set)");
         return;
     }
     match shell::probe() {

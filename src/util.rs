@@ -10,7 +10,7 @@ pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("indi");
+    let dir = base.join("indigo");
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -36,7 +36,7 @@ impl log::Log for FileLogger {
 }
 
 pub fn init_logger() {
-    let path = data_dir().join("indi.log");
+    let path = data_dir().join("indigo.log");
     // Start a new file when the old file is large.
     if fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
         let _ = fs::remove_file(&path);
@@ -49,7 +49,7 @@ pub fn init_logger() {
     }
 }
 
-/// How indi hid a window. An old hidden.json has no method: it counts as `Hide`.
+/// How indigo hid a window. An old hidden.json has no method: it counts as `Hide`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Method {
@@ -64,7 +64,7 @@ pub struct HiddenEntry {
     pub pid: u32,
     #[serde(default)]
     pub method: Method,
-    /// indi removed the taskbar button of the window (ITaskbarList::DeleteTab). It must add it again.
+    /// indigo removed the taskbar button of the window (ITaskbarList::DeleteTab). It must add it again.
     /// An old file has no such field: it counts as false.
     #[serde(default)]
     pub tab_removed: bool,
@@ -79,14 +79,24 @@ fn hidden_path() -> PathBuf {
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn save_hidden(entries: &[HiddenEntry]) {
+    try_save_hidden(entries);
+}
+
+/// Same as `save_hidden`. It returns true only if the file was written.
+pub fn try_save_hidden(entries: &[HiddenEntry]) -> bool {
     let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match serde_json::to_string(entries) {
         Ok(s) => {
             if let Err(e) = fs::write(hidden_path(), s) {
                 log::error!("cannot write hidden.json: {e}");
+                return false;
             }
+            true
         }
-        Err(e) => log::error!("cannot encode hidden.json: {e}"),
+        Err(e) => {
+            log::error!("cannot encode hidden.json: {e}");
+            false
+        }
     }
 }
 
@@ -95,6 +105,37 @@ pub fn load_hidden() -> Vec<HiddenEntry> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
+}
+
+/// Add the legacy entries to the current entries. An entry of the current list wins for the same HWND and PID.
+pub fn merge_legacy(current: Vec<HiddenEntry>, legacy: Vec<HiddenEntry>) -> Vec<HiddenEntry> {
+    let mut all = current;
+    for e in legacy {
+        if !all.iter().any(|c| c.hwnd == e.hwnd && c.pid == e.pid) {
+            all.push(e);
+        }
+    }
+    all
+}
+
+/// The old name of the app was "indi". If `%LOCALAPPDATA%\indi\hidden.json` exists, move its
+/// entries into the current hidden.json, so windows that an old build hid are not lost.
+/// Call this once at start, before the restore of stale windows.
+pub fn migrate_legacy_hidden() {
+    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return };
+    let legacy_path = base.join("indi").join("hidden.json");
+    let Ok(text) = fs::read_to_string(&legacy_path) else { return };
+    let Ok(legacy) = serde_json::from_str::<Vec<HiddenEntry>>(&text) else {
+        log::error!("cannot read legacy hidden.json: the file stays");
+        return;
+    };
+    if !try_save_hidden(&merge_legacy(load_hidden(), legacy)) {
+        log::error!("cannot save the merged hidden.json: the legacy file stays");
+        return;
+    }
+    if let Err(e) = fs::remove_file(&legacy_path) {
+        log::error!("cannot remove legacy hidden.json: {e}");
+    }
 }
 
 /// Build the list for hidden.json. It holds the hidden windows and the pending ones
@@ -183,7 +224,7 @@ pub fn restore_uses_swp(method: Method) -> bool {
 pub struct FgInfo<'a> {
     /// The monitor of the window (None if unknown).
     pub monitor: Option<&'a str>,
-    /// indi hid this window.
+    /// indigo hid this window.
     pub hidden: bool,
     /// The window covers its whole monitor.
     pub fullscreen: bool,
@@ -197,7 +238,7 @@ pub enum FocusTarget {
     Nothing,
     /// Focus this window.
     Window(isize),
-    /// Focus the desktop (only for a window that indi just hid on the switched monitor).
+    /// Focus the desktop (only for a window that indigo just hid on the switched monitor).
     Shell,
 }
 
@@ -280,7 +321,7 @@ mod tests {
         assert_eq!(focus_target(fg("B", false, true, false), "A", Some(5)), FocusTarget::Nothing);
         // A normal window on monitor B too.
         assert_eq!(focus_target(fg("B", false, false, false), "A", Some(5)), FocusTarget::Nothing);
-        // Also if the window on B is hidden by indi: nothing for monitor A to do.
+        // Also if the window on B is hidden by indigo: nothing for monitor A to do.
         assert_eq!(focus_target(fg("B", true, false, false), "A", Some(5)), FocusTarget::Nothing);
         // A foreground window with an unknown monitor is left alone.
         let unknown = Some(FgInfo { monitor: None, hidden: false, fullscreen: false, shell: false });
@@ -292,7 +333,7 @@ mod tests {
         // The window on A is not hidden and not fullscreen: focus the MRU candidate.
         assert_eq!(focus_target(fg("A", false, false, false), "A", Some(5)), FocusTarget::Window(5));
         assert_eq!(focus_target(fg("A", false, false, false), "A", None), FocusTarget::Nothing);
-        // A fullscreen window on A that indi did not hide keeps the focus.
+        // A fullscreen window on A that indigo did not hide keeps the focus.
         assert_eq!(focus_target(fg("A", false, true, false), "A", Some(5)), FocusTarget::Nothing);
         // The desktop or no foreground window: focus the candidate, never the shell.
         assert_eq!(focus_target(fg("B", false, false, true), "A", Some(5)), FocusTarget::Window(5));
@@ -302,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_is_only_the_last_resort_for_a_window_that_indi_hid_on_the_same_monitor() {
+    fn shell_is_only_the_last_resort_for_a_window_that_indigo_hid_on_the_same_monitor() {
         // The window that had the focus on A is hidden: a visible window first, the desktop last.
         assert_eq!(focus_target(fg("A", true, false, false), "A", Some(5)), FocusTarget::Window(5));
         assert_eq!(focus_target(fg("A", true, false, false), "A", None), FocusTarget::Shell);
@@ -355,6 +396,14 @@ mod tests {
         // 2 is hidden and pending: it counts as cloak.
         assert_eq!(v[1], HiddenEntry { hwnd: 2, pid: 102, method: Method::Cloak, tab_removed: true });
         assert_eq!(v[2], HiddenEntry { hwnd: 3, pid: 103, method: Method::Cloak, tab_removed: false });
+    }
+
+    #[test]
+    fn legacy_entries_are_added_and_current_entries_win() {
+        let e = |hwnd, pid| HiddenEntry { hwnd, pid, method: Method::Hide, tab_removed: false };
+        // Same HWND and PID: the current entry wins. Same HWND, other PID: both stay.
+        let v = merge_legacy(vec![e(1, 10)], vec![e(1, 10), e(1, 99), e(2, 20)]);
+        assert_eq!(v, vec![e(1, 10), e(1, 99), e(2, 20)]);
     }
 
     #[test]
