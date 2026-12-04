@@ -4,6 +4,8 @@ mod anim;
 mod hide;
 mod model;
 mod overlay;
+mod overview;
+mod ovlayout;
 mod shell;
 mod util;
 mod win;

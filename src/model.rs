@@ -203,6 +203,14 @@ impl Model {
         }
     }
 
+    /// The windows of one workspace (number from 1), most recent first.
+    pub fn workspace_windows(&self, monitor: &str, ws: usize) -> Vec<Hwnd> {
+        match (self.index(monitor), ws.checked_sub(1)) {
+            (Some(i), Some(s)) => self.monitors[i].spaces.get(s).map_or_else(Vec::new, |w| w.windows.iter().rev().copied().collect()),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn is_tracked(&self, hwnd: Hwnd) -> bool {
         self.locate(hwnd).is_some()
     }
@@ -479,6 +487,16 @@ mod tests {
             }
         }
         m
+    }
+
+    #[test]
+    fn workspace_windows_most_recent_first() {
+        let m = layout_a(&[&[1, 2], &[3]]);
+        assert_eq!(m.workspace_windows("A", 1), vec![2, 1]);
+        assert_eq!(m.workspace_windows("A", 2), vec![3]);
+        assert!(m.workspace_windows("A", 3).is_empty());
+        assert!(m.workspace_windows("A", 0).is_empty());
+        assert!(m.workspace_windows("missing", 1).is_empty());
     }
 
     #[test]

@@ -27,7 +27,11 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
 
+pub use gfx::Thumb;
 use gfx::Gfx;
+
+/// The main thread waits this long for the pictures of the overview.
+const THUMB_TIMEOUT_MS: u64 = 400;
 use snapcache::{SnapCache, SnapKey};
 use spring::*;
 
@@ -84,6 +88,19 @@ enum Cmd {
     SwitchDone,
     /// The windows of one workspace (or all, None) changed: the snapshots are not right.
     Invalidate(Option<usize>),
+    /// Small CPU pictures of workspaces, for the overview.
+    Thumbs(Box<ThumbArgs>),
+}
+
+struct ThumbArgs {
+    /// Stable workspace ids.
+    ids: Vec<usize>,
+    /// The workspace that shows now: its picture is the live desktop.
+    active: usize,
+    max_w: i32,
+    max_h: i32,
+    /// One message for each finished picture. The worker drops the sender at the end.
+    reply: Sender<(usize, Thumb)>,
 }
 
 struct Worker {
@@ -170,6 +187,28 @@ impl Animator {
         if let Some(w) = self.workers.get(name) {
             let _ = w.tx.send(Cmd::SwitchDone);
         }
+    }
+
+    /// Small pictures of the cached snapshots of a monitor, for the overview. A workspace without
+    /// a snapshot is not in the result. The picture of `active` is the live desktop. Waits a short
+    /// time for the worker.
+    pub fn thumbs(&mut self, name: &str, ids: &[usize], active: usize, max_w: i32, max_h: i32) -> Vec<(usize, Thumb)> {
+        if !self.enabled || ABORT_ALL.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let Some(w) = self.workers.get(name) else { return Vec::new() };
+        let (reply, rx) = channel();
+        let args = ThumbArgs { ids: ids.to_vec(), active, max_w, max_h, reply };
+        if w.tx.send(Cmd::Thumbs(Box::new(args))).is_err() {
+            return Vec::new();
+        }
+        // Take the pictures that come in time. A late picture is lost, the others stay.
+        let deadline = Instant::now() + Duration::from_millis(THUMB_TIMEOUT_MS);
+        let mut out = Vec::new();
+        while let Ok(t) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            out.push(t);
+        }
+        out
     }
 
     pub fn invalidate(&mut self, name: &str, ws: Option<usize>) {
@@ -283,6 +322,9 @@ fn worker_main(rx: Receiver<Cmd>) {
                         None => st.cache.invalidate_all(),
                     };
                 }
+                Cmd::Thumbs(a) => {
+                    st.thumbs(&a);
+                }
             }
         }
         if st.active.is_some()
@@ -302,6 +344,32 @@ impl State {
     fn key(&self, ws: usize) -> SnapKey {
         let g = self.gfx.as_ref();
         SnapKey { ws, width: g.map_or(0, |g| g.w), height: g.map_or(0, |g| g.h) }
+    }
+
+    /// Small pictures for the overview. It never changes the cache order that matters for a slide
+    /// (a read only makes an entry the most recent one).
+    fn thumbs(&mut self, a: &ThumbArgs) {
+        // While a slide runs, the worker must not stall: no pictures (the cards show placeholders).
+        // The caller sees the closed channel at once.
+        if self.active.is_some() {
+            return;
+        }
+        let Some(g) = self.gfx.as_mut() else { return };
+        let _ = g.grab(if g.has_latest() { 0 } else { 100 });
+        for &id in &a.ids {
+            let key = SnapKey { ws: id, width: g.w, height: g.h };
+            let t = if id == a.active && g.has_latest() {
+                g.latest_thumb(a.max_w, a.max_h).ok()
+            } else {
+                self.cache.get(key).and_then(|tex| g.read_thumb(tex, a.max_w, a.max_h).ok())
+            };
+            // Send each picture at once: a late reader still gets the first ones.
+            if let Some(t) = t
+                && a.reply.send((id, t)).is_err()
+            {
+                return;
+            }
+        }
     }
 
     fn ensure(&mut self, geo: Geo) -> Result<(), String> {
