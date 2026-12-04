@@ -53,6 +53,8 @@ pub struct CardData {
     /// Stable workspace id. A pick uses this, because the numbers can change while the overview is open.
     pub id: usize,
     pub active: bool,
+    /// The empty workspace at the end. The card shows "+ New workspace".
+    pub trailing: bool,
     pub thumb: Option<Thumb>,
     pub windows: Vec<WinRow>,
 }
@@ -478,7 +480,11 @@ unsafe fn draw_cards(hdc: HDC, v: &View) {
                 }
                 None => {
                     fill(hdc, inner.thumb, PLACEHOLDER);
-                    let label = if card.windows.is_empty() { "empty" } else { "no preview" };
+                    let label = match (card.windows.is_empty(), card.trailing) {
+                        (true, true) => "+  New workspace",
+                        (true, false) => "empty",
+                        _ => "no preview",
+                    };
                     text(hdc, label, inner.thumb, MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
             }

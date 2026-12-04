@@ -1172,7 +1172,8 @@ impl App {
                     .filter(|&h| alive(h))
                     .map(|h| WinRow { hwnd: h, title: overview::title_of(hw(h)), icon: overview::icon_of(hw(h)) })
                     .collect();
-                CardData { number: n, id: ids.get(n - 1).copied().unwrap_or(0), active: n == active, thumb, windows }
+                let trailing = n == count && self.model.window_count(&mon, n) == 0;
+                CardData { number: n, id: ids.get(n - 1).copied().unwrap_or(0), active: n == active, trailing, thumb, windows }
             })
             .collect();
         let fg = unsafe { GetForegroundWindow() };
