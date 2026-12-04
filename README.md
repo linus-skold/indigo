@@ -60,20 +60,22 @@ indigo emulates workspaces:
 
 ## Dynamic workspaces
 
-- Each monitor starts with one workspace. A new monitor (display change) also gets one.
-- Ctrl+Alt+Shift+Right moves the foreground window to the next workspace. If there is none, indigo makes a new one at the end. Ctrl+Alt+Shift+Left does the same to the left: on the first workspace, it makes a new first workspace, and the numbers of the others go up by one.
+- Each monitor always has one empty workspace at the right end (an "N+1" workspace, as in GNOME). A monitor with no windows has only this one workspace. A monitor with windows has the workspace with the windows and the empty one. A new monitor (display change) also gets one.
+- When a window comes to the empty workspace at the end (a new window, a move, or a window from another monitor), indigo adds a new empty workspace after it.
+- Ctrl+Alt+Shift+Right moves the foreground window to the next workspace. From the last workspace with windows, the window goes to the empty workspace at the end. Ctrl+Alt+Shift+Left does the same to the left: on the first workspace, it makes a new first workspace, and the numbers of the others go up by one.
+- A window that is alone on its workspace does not move to the empty workspace at the end, or to the left of the first workspace. This would only swap the two workspaces.
 - The view follows the window. The slide runs in the direction of the move.
-- An empty workspace that is not active is removed at once (when you leave it, or after a move, or when its last window closes). The numbers close the gap. The last workspace and the active workspace are never removed.
-- Ctrl+Alt+Left and Ctrl+Alt+Right switch between existing workspaces only. They do not wrap. At the first or the last workspace, nothing happens (no bounce).
+- An empty workspace in the middle that is not active is removed at once (when you leave it, or after a move, or when its last window closes). The numbers close the gap. The workspace at the end stays when you leave it. If the last workspace with windows becomes empty and is not active, indigo removes it, so that only one empty workspace stays at the end. If the active workspace is empty and next to the empty workspace at the end, they are one workspace.
+- Ctrl+Alt+Left and Ctrl+Alt+Right switch between existing workspaces. They do not wrap. Ctrl+Alt+Right from the last workspace with windows goes to the empty workspace at the end. At the first workspace and at the empty workspace at the end, nothing happens (no bounce).
 - The number keys work for workspaces that exist. A number beyond the count does nothing.
-- The tray menu and the number box show "N / count".
+- The tray menu and the number box show "N / count". The count includes the empty workspace at the end, for example "3 / 3" when you are on it.
 
 ## Workspace overview
 
 Ctrl+Alt+Up opens an overview of the workspaces of the monitor that has the cursor. Ctrl+Alt+Up again, Ctrl+Alt+Down or Esc closes it.
 
 - The overview is a topmost, dimmed window over the work area of that monitor. It is a tool window: it is not on the taskbar and not in Alt+Tab. It is excluded from capture (`WDA_EXCLUDEFROMCAPTURE`), so the snapshots of the slide never show it.
-- There is one card for each workspace, in order. A card shows the number (a dot marks the active workspace), a picture of the workspace, and the icon and title of each window. A card shows at most 4 rows. If there are more windows, the last row says "+N more".
+- There is one card for each workspace, in order. The empty workspace at the end has a card with "+  New workspace". A click on it switches there. A card shows the number (a dot marks the active workspace), a picture of the workspace, and the icon and title of each window. A card shows at most 4 rows. If there are more windows, the last row says "+N more".
 - The picture is the cached snapshot of the slide animation. The active workspace shows the live desktop. If there is no snapshot, or if `INDIGO_NO_ANIM` is set, the card shows a plain placeholder.
 - Mouse: a click on a card switches to that workspace. A click on a window row switches to its workspace and focuses that window. A click outside the cards closes the overview.
 - Keyboard: the arrow keys mark a card (no wrap), Enter switches, 1..9 switch to that card, Esc closes.
@@ -136,7 +138,7 @@ Self-tests:
 | Win+Ctrl+Alt+1..9 | Switch to workspace N on the current monitor (if it exists) |
 | Win+Ctrl+Alt+Shift+1..9 | Move the foreground window to workspace N (if it exists) |
 | Ctrl+Alt+Left / Right | Previous / next existing workspace (no wrap) |
-| Ctrl+Alt+Shift+Left / Right | Move the foreground window to the previous / next workspace (a new one at the end), and follow it |
+| Ctrl+Alt+Shift+Left / Right | Move the foreground window to the previous / next workspace (the empty one at the end for the last), and follow it |
 | Ctrl+Alt+Up | Open the workspace overview on the monitor that has the cursor (a second press closes it) |
 | Ctrl+Alt+Down | Close the workspace overview |
 

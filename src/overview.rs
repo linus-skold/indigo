@@ -53,6 +53,8 @@ pub struct CardData {
     /// Stable workspace id. A pick uses this, because the numbers can change while the overview is open.
     pub id: usize,
     pub active: bool,
+    /// The empty workspace at the end. The card shows "+ New workspace".
+    pub trailing: bool,
     pub thumb: Option<Thumb>,
     pub windows: Vec<WinRow>,
 }
@@ -475,10 +477,21 @@ unsafe fn draw_cards(hdc: HDC, v: &View) {
                         ..Default::default()
                     };
                     StretchDIBits(hdc, d.x, d.y, d.w, d.h, 0, 0, t.w, t.h, Some(t.bgra.as_ptr() as *const _), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                    if card.trailing && card.windows.is_empty() {
+                        // The label goes over the picture, on a band that keeps it readable.
+                        let bh = s(36).min(inner.thumb.h);
+                        let band = R { x: inner.thumb.x, y: inner.thumb.y + (inner.thumb.h - bh) / 2, w: inner.thumb.w, h: bh };
+                        fill(hdc, band, PLACEHOLDER);
+                        text(hdc, "+  New workspace", band, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
                 }
                 None => {
                     fill(hdc, inner.thumb, PLACEHOLDER);
-                    let label = if card.windows.is_empty() { "empty" } else { "no preview" };
+                    let label = match (card.windows.is_empty(), card.trailing) {
+                        (true, true) => "+  New workspace",
+                        (true, false) => "empty",
+                        _ => "no preview",
+                    };
                     text(hdc, label, inner.thumb, MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
             }

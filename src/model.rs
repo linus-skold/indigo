@@ -1,8 +1,9 @@
 //! Pure workspace model. It makes no Win32 calls.
 //!
-//! Each monitor has its own ordered list of workspaces. A monitor starts with one workspace.
-//! Workspaces are made and removed on demand. Only the active workspace can be empty: an empty
-//! workspace that is not active is removed at once, and the numbers close the gap.
+//! Each monitor has its own ordered list of workspaces. A monitor starts with one empty workspace.
+//! Invariant: the last workspace is always empty (the "N+1" workspace). Apart from it, only the
+//! active workspace can be empty: an empty workspace that is not active is removed at once, and
+//! the numbers close the gap. When a window enters the last workspace, a new empty one follows it.
 //!
 //! Workspace numbers are 1-based in the API and follow the order of the list. They change when a
 //! workspace is added in front or removed. A workspace also has a stable id that never changes,
@@ -83,11 +84,12 @@ impl Model {
         self.monitors.iter().position(|m| m.id == id)
     }
 
-    /// Remove the workspaces that are empty and not active. The last workspace and the active
-    /// one stay. The active index follows the gap.
+    /// Keep the invariant. Remove the workspaces that are empty and not active, but keep the
+    /// last one. The active index follows the gap. Then, if the last workspace holds a window,
+    /// add an empty one after it.
     fn compact(&mut self, mi: usize) {
         let mut i = 0;
-        while self.monitors[mi].spaces.len() > 1 && i < self.monitors[mi].spaces.len() {
+        while i + 1 < self.monitors[mi].spaces.len() {
             let m = &mut self.monitors[mi];
             if i != m.active && m.spaces[i].windows.is_empty() {
                 let ws = m.spaces.remove(i);
@@ -98,6 +100,18 @@ impl Model {
             } else {
                 i += 1;
             }
+        }
+        let m = &mut self.monitors[mi];
+        let n = m.spaces.len();
+        if n >= 2 && m.spaces[n - 1].windows.is_empty() && m.spaces[n - 2].windows.is_empty() {
+            // The active workspace (the only empty one in front) is next to the last one:
+            // it is the last one, and the extra empty workspace goes.
+            let ws = m.spaces.pop().expect("two workspaces");
+            self.removed.push((m.id.clone(), ws.id));
+        }
+        if self.monitors[mi].spaces.last().is_some_and(|s| !s.windows.is_empty()) {
+            let ws = self.new_workspace();
+            self.monitors[mi].spaces.push(ws);
         }
     }
 
@@ -257,6 +271,7 @@ impl Model {
         if let Some(mi) = old_monitor {
             self.compact(mi);
         }
+        self.compact(target);
         if self.hidden.remove(&hwnd) {
             vec![Action::Show(hwnd)]
         } else {
@@ -378,8 +393,10 @@ impl Model {
         let (mi, si, _) = self.locate(hwnd)?;
         let m = &self.monitors[mi];
         let target = si as i64 + i64::from(delta.signum());
-        // A window that is alone on an edge workspace: a new workspace would only replace the old one.
-        if (target < 0 || target >= m.spaces.len() as i64) && m.spaces[si].windows.len() == 1 {
+        // A window that is alone on its workspace and goes to the left edge or to an empty
+        // workspace: the move would only swap the two workspaces.
+        let empty_target = target >= 0 && m.spaces.get(target as usize).is_some_and(|s| s.windows.is_empty());
+        if (target < 0 || target >= m.spaces.len() as i64 || empty_target) && m.spaces[si].windows.len() == 1 {
             return None;
         }
         let to = if target < 0 || target >= m.spaces.len() as i64 {
@@ -427,7 +444,8 @@ impl Model {
     }
 
     #[cfg(test)]
-    /// Set the windows of the workspaces of a monitor (test helper). No compaction.
+    /// Set the windows of the workspaces of a monitor (test helper). It adds the trailing
+    /// empty workspace, as the invariant needs.
     pub fn set_layout(&mut self, monitor: &str, layout: &[&[Hwnd]], active: usize) {
         let mi = self.index(monitor).expect("monitor");
         let spaces: Vec<Workspace> = layout
@@ -440,6 +458,7 @@ impl Model {
             .collect();
         self.monitors[mi].spaces = spaces;
         self.monitors[mi].active = active;
+        self.compact(mi);
     }
 
     #[cfg(test)]
@@ -528,23 +547,26 @@ mod tests {
         let mut m = layout_a(&[&[1], &[2]]);
         assert!(m.switch("A", 1, &up).is_empty());
         assert!(m.switch("A", 0, &up).is_empty());
-        assert!(m.switch("A", 3, &up).is_empty());
+        assert!(m.switch("A", 4, &up).is_empty()); // the trailing workspace is number 3
         assert!(m.switch("A", 9, &up).is_empty());
         assert!(m.switch("missing", 2, &up).is_empty());
         assert_eq!(m.active("A"), Some(1));
     }
 
     #[test]
-    fn move_right_creates_a_workspace() {
+    fn move_right_goes_to_the_trailing_workspace() {
         let mut m = two();
         m.assign(1, "A");
         m.assign(2, "A");
-        assert_eq!(m.next_workspace_id(), 3);
+        // Ids 1 and 2 are the first workspaces of A and B. The trailing workspace of A has id 3.
+        assert_eq!(m.next_workspace_id(), 4);
         let plan = m.neighbor_plan(2, 1).expect("plan");
         assert_eq!((plan.dir, plan.from, plan.to), (1, 1, 3));
         let acts = m.move_to_neighbor(2, 1, &up);
         assert_eq!(acts, vec![Action::Hide(1), Action::Focus(2)]);
-        assert_eq!(m.workspace_count("A"), 2);
+        // A new trailing workspace follows the one that got the window.
+        assert_eq!(m.workspace_count("A"), 3);
+        assert_eq!(m.window_count("A", 3), 0);
         assert_eq!(m.active("A"), Some(2));
         assert_eq!(m.workspace_of(2), Some(2));
         assert_eq!(m.workspace_id_of(2), Some(3));
@@ -561,7 +583,7 @@ mod tests {
         assert_eq!(plan.from, old_id);
         let acts = m.move_to_neighbor(2, -1, &up);
         assert_eq!(acts, vec![Action::Hide(1), Action::Focus(2)]);
-        assert_eq!(m.workspace_count("A"), 3);
+        assert_eq!(m.workspace_count("A"), 4);
         // The new workspace is first. The old numbers moved up.
         assert_eq!(m.active("A"), Some(1));
         assert_eq!(m.workspace_of(2), Some(1));
@@ -576,8 +598,9 @@ mod tests {
         let mut m = layout_a(&[&[1], &[2]]);
         let acts = m.move_to_neighbor(1, 1, &up);
         assert_eq!(acts, vec![Action::Show(2), Action::Focus(1)]);
-        // The old workspace is empty now: removed. Both windows are on the one workspace.
-        assert_eq!(m.workspace_count("A"), 1);
+        // The old workspace is empty now: removed. Both windows are on one workspace. The
+        // trailing workspace stays.
+        assert_eq!(m.workspace_count("A"), 2);
         assert_eq!(m.active("A"), Some(1));
         assert_eq!(m.workspace_of(1), Some(1));
         assert_eq!(m.workspace_of(2), Some(1));
@@ -590,12 +613,12 @@ mod tests {
         let mut m = layout_a(&[&[1], &[2]]);
         // Move window 1 away from the active workspace by number: the active one stays, even if empty.
         m.move_window(1, 2, &up);
-        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.workspace_count("A"), 3);
         assert_eq!(m.window_count("A", 1), 0);
         // Leave it: it is removed and the numbers close the gap.
         let acts = m.switch("A", 2, &up);
         assert!(acts.contains(&Action::Focus(1)));
-        assert_eq!(m.workspace_count("A"), 1);
+        assert_eq!(m.workspace_count("A"), 2);
         assert_eq!(m.active("A"), Some(1));
         assert_eq!(m.take_removed().len(), 1);
     }
@@ -605,7 +628,7 @@ mod tests {
         let mut m = layout_a(&[&[1], &[2], &[3]]);
         m.switch("A", 3, &up); // active is 3, workspaces 1 and 2 hold hidden windows
         m.move_window(2, 3, &up); // workspace 2 is empty and not active
-        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.workspace_count("A"), 3);
         assert_eq!(m.active("A"), Some(2)); // the index follows the gap
         assert_eq!(m.workspace_of(2), Some(2));
         assert_eq!(m.workspace_of(1), Some(1));
@@ -616,14 +639,16 @@ mod tests {
         let mut m = two();
         m.assign(1, "A");
         m.remove(1);
+        // The active workspace is empty and next to the trailing one: it is the last one.
         assert_eq!(m.workspace_count("A"), 1);
         assert_eq!(m.active("A"), Some(1));
         // Two workspaces, the window of the active one is destroyed: the active one stays.
         let mut m = layout_a(&[&[1], &[2]]);
         m.remove(1);
-        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.workspace_count("A"), 3);
         assert_eq!(m.active("A"), Some(1));
-        // The window of the inactive one is destroyed: that workspace goes.
+        // The window of the inactive one is destroyed: that workspace goes. The active empty
+        // workspace is next to the trailing one, so it is the last one.
         m.remove(2);
         assert_eq!(m.workspace_count("A"), 1);
     }
@@ -631,11 +656,11 @@ mod tests {
     #[test]
     fn number_keys_beyond_the_count_do_nothing() {
         let mut m = layout_a(&[&[1], &[2]]);
-        assert!(m.move_window(1, 3, &up).is_empty());
+        assert!(m.move_window(1, 4, &up).is_empty());
         assert!(m.move_window(1, 9, &up).is_empty());
         assert!(m.move_window(1, 0, &up).is_empty());
         assert_eq!(m.workspace_of(1), Some(1));
-        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.workspace_count("A"), 3);
     }
 
     #[test]
@@ -661,8 +686,9 @@ mod tests {
         assert_eq!(m.monitor_of(1), Some("B"));
         assert_eq!(m.workspace_of(1), Some(2));
         assert!(!m.is_hidden(1));
-        // Workspace 1 of A is empty but active, so it stays.
-        assert_eq!(m.workspace_count("A"), 2);
+        // Workspace 1 of A is empty but active, so it stays. The trailing one stays too.
+        assert_eq!(m.workspace_count("A"), 3);
+        assert_eq!(m.workspace_count("B"), 3);
     }
 
     #[test]
@@ -671,7 +697,7 @@ mod tests {
         m.set_layout("B", &[&[10]], 0);
         // The hidden window 2 is moved to monitor B (assign moves it and shows it).
         assert_eq!(m.assign(2, "B"), vec![Action::Show(2)]);
-        assert_eq!(m.workspace_count("A"), 1);
+        assert_eq!(m.workspace_count("A"), 2);
     }
 
     #[test]
@@ -680,7 +706,8 @@ mod tests {
         assert!(m.is_hidden(2));
         assert!(m.remove(2));
         assert!(!m.is_hidden(2));
-        assert!(m.switch("A", 2, &up).is_empty()); // the workspace is gone
+        assert!(m.switch("A", 3, &up).is_empty()); // the workspace is gone
+        assert_eq!(m.workspace_count("A"), 2);
         assert!(!m.remove(2));
     }
 
@@ -732,7 +759,8 @@ mod tests {
         assert_eq!(m.workspace_of(1), Some(1));
         assert!(m.assign(1, "A").is_empty());
         // The window joins the active workspace. The old one is empty and not active: removed.
-        assert_eq!(m.workspace_count("A"), 1);
+        // The trailing workspace stays.
+        assert_eq!(m.workspace_count("A"), 2);
         assert_eq!(m.workspace_id_of(1), m.workspace_id_of(2));
     }
 
@@ -784,28 +812,217 @@ mod tests {
         // The only window of workspace 2 died. Next must not go to a workspace that is gone.
         let mut m = layout_a(&[&[1], &[2]]);
         let count_before = m.workspace_count("A");
-        assert_eq!(neighbor_number(1, count_before, 1), Some(2)); // a stale read would go there
+        assert_eq!(count_before, 3);
+        assert_eq!(neighbor_number(2, count_before, 1), Some(3)); // a stale read would go there
+        m.switch("A", 2, &up);
+        m.switch("A", 1, &up);
         assert_eq!(m.prune(|w| w != 2), vec![2]);
         let count = m.workspace_count("A");
-        assert_eq!(count, 1);
-        assert_eq!(neighbor_number(m.active("A").unwrap(), count, 1), None);
-        assert!(m.switch("A", 2, &up).is_empty());
+        assert_eq!(count, 2);
+        // Workspace 2 is the trailing one now. Next from it does nothing.
+        assert_eq!(neighbor_number(2, count, 1), None);
+        assert!(m.switch("A", 3, &up).is_empty());
     }
 
     #[test]
     fn a_window_alone_on_an_edge_workspace_does_not_move() {
         let mut m = two();
         m.assign(1, "A");
-        // Alone on the only workspace: both directions are no-ops, and there is no plan.
+        // Alone on its workspace, next to the trailing one: both directions are no-ops.
         assert_eq!(m.neighbor_plan(1, 1), None);
         assert_eq!(m.neighbor_plan(1, -1), None);
         assert!(m.move_to_neighbor(1, 1, &up).is_empty());
         assert!(m.move_to_neighbor(1, -1, &up).is_empty());
-        assert_eq!(m.workspace_count("A"), 1);
+        assert_eq!(m.workspace_count("A"), 2);
         assert_eq!(m.workspace_id_of(1), Some(1));
-        // With a second window on the workspace, the move makes a new one.
+        // With a second window on the workspace, the move goes to the trailing one.
         m.assign(2, "A");
         assert!(m.neighbor_plan(1, 1).is_some());
+    }
+
+    /// Check the invariant for monitor A: the last workspace is empty. Another empty one can
+    /// only be the active one.
+    fn assert_invariant(m: &Model, monitor: &str) {
+        let n = m.workspace_count(monitor);
+        let active = m.active(monitor).unwrap();
+        assert_eq!(m.window_count(monitor, n), 0, "the last workspace is empty");
+        for i in 1..n {
+            assert!(m.window_count(monitor, i) > 0 || i == active, "workspace {i} is empty and not active");
+        }
+    }
+
+    #[test]
+    fn start_state_has_a_trailing_workspace() {
+        let mut m = two();
+        // A monitor without windows has one empty workspace.
+        assert_eq!(m.workspace_count("A"), 1);
+        assert_invariant(&m, "A");
+        // A monitor with windows has the workspace with the windows and an empty one.
+        m.assign(1, "A");
+        m.assign(2, "A");
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.window_count("A", 1), 2);
+        assert_invariant(&m, "A");
+        assert_eq!(m.workspace_count("B"), 1);
+    }
+
+    #[test]
+    fn window_in_the_trailing_workspace_adds_a_new_one() {
+        let mut m = two();
+        m.assign(1, "A");
+        assert!(m.switch("A", 2, &up).contains(&Action::Hide(1)));
+        // A new window opens while the trailing workspace is active.
+        m.assign(2, "A");
+        assert_eq!(m.workspace_of(2), Some(2));
+        assert_eq!(m.workspace_count("A"), 3);
+        assert_invariant(&m, "A");
+        // A move into the trailing workspace does the same.
+        m.move_window(2, 3, &up);
+        assert_eq!(m.window_count("A", 3), 1);
+        assert_eq!(m.workspace_count("A"), 4); // workspace 2 is empty and active
+        assert_invariant(&m, "A");
+        // A window from another monitor does the same.
+        m.set_layout("B", &[&[10]], 0);
+        m.assign(10, "A");
+        assert_invariant(&m, "A");
+        assert_invariant(&m, "B");
+    }
+
+    #[test]
+    fn leaving_the_trailing_workspace_keeps_it() {
+        let mut m = two();
+        m.assign(1, "A");
+        m.switch("A", 2, &up);
+        m.switch("A", 1, &up);
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.window_count("A", 2), 0);
+        assert_invariant(&m, "A");
+        assert!(m.take_removed().is_empty());
+    }
+
+    #[test]
+    fn the_last_occupied_workspace_is_removed_when_it_gets_empty() {
+        let mut m = layout_a(&[&[1], &[2]]);
+        assert_eq!(m.workspace_count("A"), 3);
+        // Window 2 closes while workspace 1 is active: workspace 2 goes, one trailing stays.
+        m.remove(2);
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_invariant(&m, "A");
+        // The same for a window that moves away.
+        let mut m = layout_a(&[&[1], &[2]]);
+        m.set_layout("B", &[&[10]], 0);
+        m.assign(2, "B");
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_invariant(&m, "A");
+        // An active empty workspace next to the trailing one is the last one.
+        let mut m = layout_a(&[&[1]]);
+        m.remove(1);
+        assert_eq!(m.workspace_count("A"), 1);
+        assert_invariant(&m, "A");
+    }
+
+    #[test]
+    fn leaving_an_empty_middle_workspace_for_the_trailing_one() {
+        let mut m = layout_a(&[&[1], &[2]]);
+        m.remove(1); // workspace 1 is empty and active, in the middle
+        assert_eq!(m.workspace_count("A"), 3);
+        m.switch("A", 3, &up);
+        // The empty middle workspace goes. The trailing one stays and is active.
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.active("A"), Some(2));
+        assert_eq!(m.window_count("A", 1), 1);
+        assert_invariant(&m, "A");
+        // Leave the active empty last workspace for the one with the window: it stays.
+        m.switch("A", 1, &up);
+        assert_eq!(m.workspace_count("A"), 2);
+        assert_invariant(&m, "A");
+    }
+
+    #[test]
+    fn random_operations_keep_the_invariant() {
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let names = ["A", "B", "C"];
+        let mut m = Model::new();
+        let mut mons: Vec<String> = vec!["A".into(), "B".into()];
+        m.set_monitors(&mons);
+        for step in 0..600 {
+            let hw = 1 + next(12) as Hwnd;
+            let mon = names[next(3) as usize];
+            match next(7) {
+                0 | 1 => {
+                    m.assign(hw, mon);
+                }
+                2 => {
+                    m.remove(hw);
+                }
+                3 => {
+                    let n = 1 + next(5) as usize;
+                    m.switch(mon, n, &up);
+                }
+                4 => {
+                    let delta = if next(2) == 0 { -1 } else { 1 };
+                    m.move_to_neighbor(hw, delta, &up);
+                }
+                5 => {
+                    let n = 1 + next(5) as usize;
+                    m.move_window(hw, n, &up);
+                }
+                _ => {
+                    mons = names.iter().filter(|_| next(3) != 0).map(|s| s.to_string()).collect();
+                    if mons.is_empty() {
+                        mons.push("A".into());
+                    }
+                    m.set_monitors(&mons);
+                }
+            }
+            let tracked = m.tracked_windows();
+            let unique: HashSet<Hwnd> = tracked.iter().copied().collect();
+            assert_eq!(tracked.len(), unique.len(), "step {step}: a window is twice in the model");
+            assert!(m.hidden_windows().iter().all(|w| unique.contains(w)), "step {step}: hidden window is not tracked");
+            for id in m.monitor_ids() {
+                assert_invariant(&m, &id);
+            }
+            m.take_removed();
+        }
+    }
+
+    #[test]
+    fn next_from_the_last_occupied_goes_to_the_trailing_workspace() {
+        let m = layout_a(&[&[1], &[2]]);
+        let count = m.workspace_count("A");
+        assert_eq!(count, 3);
+        assert_eq!(neighbor_number(2, count, 1), Some(3));
+        // On the trailing workspace, next does nothing.
+        assert_eq!(neighbor_number(3, count, 1), None);
+    }
+
+    #[test]
+    fn move_right_from_the_last_occupied_uses_the_trailing_workspace() {
+        let mut m = layout_a(&[&[1], &[2, 3]]);
+        m.switch("A", 2, &up);
+        let trailing = m.workspace_id("A", 3).unwrap();
+        let plan = m.neighbor_plan(3, 1).expect("plan");
+        assert_eq!(plan.to, trailing);
+        m.move_to_neighbor(3, 1, &up);
+        assert_eq!(m.workspace_id_of(3), Some(trailing));
+        assert_eq!(m.active("A"), Some(3));
+        assert_eq!(m.workspace_count("A"), 4);
+        assert_invariant(&m, "A");
+        // The only window of the last occupied workspace does not move.
+        assert_eq!(m.neighbor_plan(3, 1), None);
+        // Left at the left edge still makes a new workspace.
+        m.switch("A", 1, &up);
+        let before = m.workspace_count("A");
+        assert!(m.neighbor_plan(1, -1).is_none()); // alone: no move
+        m.assign(4, "A");
+        m.move_to_neighbor(4, -1, &up);
+        assert_eq!(m.workspace_count("A"), before + 1);
+        assert_eq!(m.workspace_of(4), Some(1));
+        assert_invariant(&m, "A");
     }
 
     #[test]
@@ -817,10 +1034,10 @@ mod tests {
         m.move_to_neighbor(2, 1, &up); // a new workspace; window 1 stays on the first one
         let second = m.active_id("A").unwrap();
         assert_ne!(first, second);
-        assert_eq!(m.workspace_count("A"), 2);
+        assert_eq!(m.workspace_count("A"), 3);
         // Window 1 closes: the first workspace is empty and not active, so it is removed.
         m.remove(1);
-        assert_eq!(m.workspace_count("A"), 1);
+        assert_eq!(m.workspace_count("A"), 2);
         assert_eq!(m.active_id("A"), Some(second));
         assert!(m.next_workspace_id() > second);
         assert!(m.take_removed().iter().any(|(mon, id)| mon == "A" && *id == first));

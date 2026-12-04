@@ -718,8 +718,8 @@ impl App {
         let before = self.model.hidden_windows();
         let actions = f(&mut self.model);
         // Removed workspaces: forget their snapshots.
-        if let Some(an) = self.anim.as_mut() {
-            for (mon, ws) in self.model.take_removed() {
+        for (mon, ws) in self.model.take_removed() {
+            if let Some(an) = self.anim.as_mut() {
                 an.invalidate(&mon, Some(ws));
             }
         }
@@ -1063,8 +1063,8 @@ impl App {
         for h in self.model.prune(alive) {
             log::info!("window {h:#x} died");
         }
-        if let Some(an) = self.anim.as_mut() {
-            for (mon, ws) in self.model.take_removed() {
+        for (mon, ws) in self.model.take_removed() {
+            if let Some(an) = self.anim.as_mut() {
                 an.invalidate(&mon, Some(ws));
             }
         }
@@ -1172,7 +1172,8 @@ impl App {
                     .filter(|&h| alive(h))
                     .map(|h| WinRow { hwnd: h, title: overview::title_of(hw(h)), icon: overview::icon_of(hw(h)) })
                     .collect();
-                CardData { number: n, id: ids.get(n - 1).copied().unwrap_or(0), active: n == active, thumb, windows }
+                let trailing = n == count && self.model.window_count(&mon, n) == 0;
+                CardData { number: n, id: ids.get(n - 1).copied().unwrap_or(0), active: n == active, trailing, thumb, windows }
             })
             .collect();
         let fg = unsafe { GetForegroundWindow() };
