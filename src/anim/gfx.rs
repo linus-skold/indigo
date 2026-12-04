@@ -16,6 +16,13 @@ use windows::core::{Interface, w};
 
 use super::spring::{BACKGROUND, clip_layer};
 
+/// A small picture in memory: B, G, R, A bytes, top row first.
+pub struct Thumb {
+    pub w: i32,
+    pub h: i32,
+    pub bgra: Vec<u8>,
+}
+
 pub struct Gfx {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -291,6 +298,68 @@ impl Gfx {
     pub fn set_capture_excluded(&self, excluded: bool) {
         unsafe {
             let _ = SetWindowDisplayAffinity(self.hwnd, if excluded { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+        }
+    }
+
+    /// The newest desktop picture as a small CPU picture (for the overview).
+    pub fn latest_thumb(&self, max_w: i32, max_h: i32) -> Result<Thumb, String> {
+        self.read_thumb(&self.latest, max_w, max_h)
+    }
+
+    /// Copy a texture to the CPU and scale it down (box filter) to fit in `max_w` x `max_h`.
+    pub fn read_thumb(&self, src: &ID3D11Texture2D, max_w: i32, max_h: i32) -> Result<Thumb, String> {
+        if max_w <= 0 || max_h <= 0 {
+            return Err("empty thumbnail size".to_string());
+        }
+        // The same size ratio as the texture. Never larger than the texture.
+        let scale = (max_w as f64 / self.w as f64).min(max_h as f64 / self.h as f64).min(1.0);
+        let (tw, th) = (((self.w as f64 * scale) as i32).max(1), ((self.h as f64 * scale) as i32).max(1));
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: self.w as u32,
+                Height: self.h as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut st: Option<ID3D11Texture2D> = None;
+            self.device.CreateTexture2D(&desc, None, Some(&mut st)).map_err(err("staging"))?;
+            let st = st.ok_or("no staging texture")?;
+            self.ctx.CopyResource(&st, src);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).map_err(err("Map"))?;
+            let mut out = vec![0u8; (tw * th * 4) as usize];
+            // Up to 4 x 4 samples for each target pixel.
+            let (fx, fy) = (self.w as f64 / tw as f64, self.h as f64 / th as f64);
+            let (nx, ny) = ((fx.ceil() as i32).clamp(1, 4), (fy.ceil() as i32).clamp(1, 4));
+            for ty in 0..th {
+                for tx in 0..tw {
+                    let mut acc = [0u32; 3];
+                    for sy in 0..ny {
+                        for sx in 0..nx {
+                            let x = (((tx as f64 + (sx as f64 + 0.5) / nx as f64) * fx) as i32).min(self.w - 1);
+                            let y = (((ty as f64 + (sy as f64 + 0.5) / ny as f64) * fy) as i32).min(self.h - 1);
+                            let p = (m.pData as *const u8).add(y as usize * m.RowPitch as usize + x as usize * 4);
+                            for (c, a) in acc.iter_mut().enumerate() {
+                                *a += *p.add(c) as u32;
+                            }
+                        }
+                    }
+                    let o = ((ty * tw + tx) * 4) as usize;
+                    let n = (nx * ny) as u32;
+                    out[o] = (acc[0] / n) as u8;
+                    out[o + 1] = (acc[1] / n) as u8;
+                    out[o + 2] = (acc[2] / n) as u8;
+                    out[o + 3] = 255;
+                }
+            }
+            self.ctx.Unmap(&st, 0);
+            Ok(Thumb { w: tw, h: th, bgra: out })
         }
     }
 

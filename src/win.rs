@@ -14,6 +14,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -23,6 +24,7 @@ use crate::anim::{self, Animator, Geo};
 use crate::hide::{self, Backend, CloakError};
 use crate::model::{self, Action, Hwnd, Model};
 use crate::overlay::Overlay;
+use crate::overview::{self, CardData, WM_OV_CLOSE, WM_OV_PICK, WinRow};
 use crate::shell;
 use crate::util::{self, HiddenEntry, Method};
 
@@ -39,6 +41,9 @@ const ID_PREV: i32 = 300;
 const ID_NEXT: i32 = 301;
 const ID_MOVE_PREV: i32 = 302;
 const ID_MOVE_NEXT: i32 = 303;
+// Ctrl+Alt+Up opens or closes the workspace overview. Ctrl+Alt+Down closes it.
+const ID_OVERVIEW: i32 = 304;
+const ID_OVERVIEW_CLOSE: i32 = 305;
 /// Number keys 1..=9 are registered. A key beyond the number of workspaces does nothing.
 const NUMBER_KEYS: i32 = 9;
 
@@ -92,6 +97,15 @@ struct App {
     anim: Option<Animator>,
     /// Retry state of the pending windows.
     backoff: HashMap<Hwnd, Backoff>,
+    /// The workspace overview, if it is open.
+    overview: Option<OverviewState>,
+}
+
+/// An open workspace overview.
+struct OverviewState {
+    monitor: String,
+    /// The window that had the focus before the overview opened.
+    prev_fg: Option<Hwnd>,
 }
 
 fn hw(h: Hwnd) -> HWND {
@@ -906,6 +920,8 @@ impl App {
         if names.is_empty() {
             return;
         }
+        // The old overview shows the old geometry.
+        self.close_overview(false);
         self.apply(|m| m.set_monitors(&names));
         self.scan();
         // New geometry: drop the old animation workers and snapshots, then prepare the new ones.
@@ -1122,7 +1138,89 @@ impl App {
         }
     }
 
+    /// Open the overview on the monitor that has the cursor.
+    fn open_overview(&mut self) {
+        self.prune_dead();
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let hm = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        let (Some(mon), Some(mi)) = (monitor_name(hm), monitor_info(hm)) else { return };
+        let (Some(active), Some(active_id)) = (self.model.active(&mon), self.model.active_id(&mon)) else { return };
+        let count = self.model.workspace_count(&mon);
+        let area = mi.monitorInfo.rcWork;
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = unsafe { GetDpiForMonitor(hm, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+        // The pictures come first: the overview must not be on the screen when the worker reads it.
+        let ids: Vec<usize> = (1..=count).filter_map(|n| self.model.workspace_id(&mon, n)).collect();
+        let (tw, th) = overview::thumb_size(count, area, dx);
+        let mut thumbs = match self.anim.as_mut() {
+            Some(an) => an.thumbs(&mon, &ids, active_id, tw, th),
+            None => Vec::new(),
+        };
+        let cards: Vec<CardData> = (1..=count)
+            .map(|n| {
+                let thumb = ids.get(n - 1).and_then(|id| thumbs.iter().position(|(t, _)| t == id)).map(|p| thumbs.swap_remove(p).1);
+                let windows = self
+                    .model
+                    .workspace_windows(&mon, n)
+                    .into_iter()
+                    .filter(|&h| alive(h))
+                    .map(|h| WinRow { hwnd: h, title: overview::title_of(hw(h)), icon: overview::icon_of(hw(h)) })
+                    .collect();
+                CardData { number: n, active: n == active, thumb, windows }
+            })
+            .collect();
+        let fg = unsafe { GetForegroundWindow() };
+        let prev_fg = (!fg.0.is_null() && !overview::is_window(fg)).then(|| id_of(fg));
+        let main = hw(MAIN_HWND.load(Ordering::SeqCst));
+        if overview::show(overview::Open { main, area, dpi: dx, cards, selected: active - 1 }) {
+            self.overview = Some(OverviewState { monitor: mon, prev_fg });
+        }
+    }
+
+    /// Close the overview. If `restore`, the window that had the focus before gets it back.
+    fn close_overview(&mut self, restore: bool) {
+        overview::close();
+        let Some(st) = self.overview.take() else { return };
+        if restore && let Some(p) = st.prev_fg {
+            focus(p);
+        }
+    }
+
+    /// The user chose a workspace in the overview. `target` is a window to focus, or 0. The switch
+    /// uses the same path as the hotkey: `switch` (model, `apply`, slide, focus after user action).
+    fn overview_pick(&mut self, ws: usize, target: Hwnd) {
+        overview::close();
+        let Some(st) = self.overview.take() else { return };
+        self.prune_dead();
+        let target = (target != 0 && alive(target) && self.model.monitor_of(target) == Some(st.monitor.as_str())).then_some(target);
+        // The numbers can change after a dead window: trust the window, not the old number.
+        let ws = target.and_then(|t| self.model.workspace_of(t)).unwrap_or(ws);
+        let before = self.model.active(&st.monitor);
+        self.switch(&st.monitor, ws);
+        let changed = before != self.model.active(&st.monitor);
+        match target {
+            Some(t) if is_visible(t) => focus(t),
+            // Same workspace and no window: this is a close. The old window gets the focus back.
+            None if !changed => {
+                if let Some(p) = st.prev_fg {
+                    focus(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn on_hotkey(&mut self, id: i32) {
+        match id {
+            ID_OVERVIEW if self.overview.is_some() => return self.close_overview(true),
+            ID_OVERVIEW => return self.open_overview(),
+            ID_OVERVIEW_CLOSE => return self.close_overview(true),
+            // Any other hotkey closes the overview first. Then the old window is the foreground window.
+            _ => self.close_overview(true),
+        }
         // The move to a neighbor uses the foreground window and its own monitor.
         if id == ID_MOVE_PREV || id == ID_MOVE_NEXT {
             self.move_to_neighbor(if id == ID_MOVE_PREV { -1 } else { 1 });
@@ -1324,6 +1422,18 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 with_app(|app| app.on_event(wp.0 as u32, hw(lp.0)));
                 LRESULT(0)
             }
+            WM_OV_PICK => {
+                if !with_app(|app| app.overview_pick(wp.0, lp.0)) {
+                    repost(WM_OV_PICK, wp.0, lp.0);
+                }
+                LRESULT(0)
+            }
+            WM_OV_CLOSE => {
+                if !with_app(|app| app.close_overview(wp.0 != 0)) {
+                    repost(WM_OV_CLOSE, wp.0, lp.0);
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_ANIM => {
                 // Backstop: no overlay may stay on the screen.
                 let _ = KillTimer(Some(hwnd), TIMER_ANIM);
@@ -1485,7 +1595,7 @@ pub fn run() -> windows::core::Result<()> {
         init_cloak();
 
         let overlay = Overlay::new()?;
-        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new(), last_hide: HashMap::new(), last_switch: None, last_auto: HashMap::new(), anim: None, backoff: HashMap::new() }));
+        APP.with(|a| *a.borrow_mut() = Some(App { model: Model::new(), overlay, rehide: HashMap::new(), last_hide: HashMap::new(), last_switch: None, last_auto: HashMap::new(), anim: None, backoff: HashMap::new(), overview: None }));
         if std::env::var_os("INDIGO_NO_ANIM").is_some() {
             log::info!("animation: off (INDIGO_NO_ANIM is set)");
         } else {
@@ -1540,6 +1650,8 @@ fn register_hotkeys(hwnd: HWND) {
     reg(ID_MOVE_NEXT, NAV_MOVE_MODS, VK_RIGHT.0 as u32, "move to next");
     reg(ID_PREV, NAV_MODS, VK_LEFT.0 as u32, "previous");
     reg(ID_NEXT, NAV_MODS, VK_RIGHT.0 as u32, "next");
+    reg(ID_OVERVIEW, NAV_MODS, VK_UP.0 as u32, "overview");
+    reg(ID_OVERVIEW_CLOSE, NAV_MODS, VK_DOWN.0 as u32, "close overview");
 }
 
 fn install_hooks() {

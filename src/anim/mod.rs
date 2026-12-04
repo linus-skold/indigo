@@ -27,7 +27,11 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
 
+pub use gfx::Thumb;
 use gfx::Gfx;
+
+/// The main thread waits this long for the pictures of the overview.
+const THUMB_TIMEOUT_MS: u64 = 400;
 use snapcache::{SnapCache, SnapKey};
 use spring::*;
 
@@ -84,6 +88,18 @@ enum Cmd {
     SwitchDone,
     /// The windows of one workspace (or all, None) changed: the snapshots are not right.
     Invalidate(Option<usize>),
+    /// Small CPU pictures of workspaces, for the overview.
+    Thumbs(Box<ThumbArgs>),
+}
+
+struct ThumbArgs {
+    /// Stable workspace ids.
+    ids: Vec<usize>,
+    /// The workspace that shows now: its picture is the live desktop.
+    active: usize,
+    max_w: i32,
+    max_h: i32,
+    reply: Sender<Vec<(usize, Thumb)>>,
 }
 
 struct Worker {
@@ -170,6 +186,22 @@ impl Animator {
         if let Some(w) = self.workers.get(name) {
             let _ = w.tx.send(Cmd::SwitchDone);
         }
+    }
+
+    /// Small pictures of the cached snapshots of a monitor, for the overview. A workspace without
+    /// a snapshot is not in the result. The picture of `active` is the live desktop. Waits a short
+    /// time for the worker.
+    pub fn thumbs(&mut self, name: &str, ids: &[usize], active: usize, max_w: i32, max_h: i32) -> Vec<(usize, Thumb)> {
+        if !self.enabled || ABORT_ALL.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let Some(w) = self.workers.get(name) else { return Vec::new() };
+        let (reply, rx) = channel();
+        let args = ThumbArgs { ids: ids.to_vec(), active, max_w, max_h, reply };
+        if w.tx.send(Cmd::Thumbs(Box::new(args))).is_err() {
+            return Vec::new();
+        }
+        rx.recv_timeout(Duration::from_millis(THUMB_TIMEOUT_MS)).unwrap_or_default()
     }
 
     pub fn invalidate(&mut self, name: &str, ws: Option<usize>) {
@@ -283,6 +315,9 @@ fn worker_main(rx: Receiver<Cmd>) {
                         None => st.cache.invalidate_all(),
                     };
                 }
+                Cmd::Thumbs(a) => {
+                    let _ = a.reply.send(st.thumbs(&a));
+                }
             }
         }
         if st.active.is_some()
@@ -302,6 +337,30 @@ impl State {
     fn key(&self, ws: usize) -> SnapKey {
         let g = self.gfx.as_ref();
         SnapKey { ws, width: g.map_or(0, |g| g.w), height: g.map_or(0, |g| g.h) }
+    }
+
+    /// Small pictures for the overview. It never changes the cache order that matters for a slide
+    /// (a read only makes an entry the most recent one).
+    fn thumbs(&mut self, a: &ThumbArgs) -> Vec<(usize, Thumb)> {
+        let mut out = Vec::new();
+        let Some(g) = self.gfx.as_mut() else { return out };
+        // While a slide runs, `latest` belongs to the slide: use the cache only.
+        let live_ok = self.active.is_none();
+        if live_ok {
+            let _ = g.grab(if g.has_latest() { 0 } else { 100 });
+        }
+        for &id in &a.ids {
+            let key = SnapKey { ws: id, width: g.w, height: g.h };
+            let t = if id == a.active && live_ok && g.has_latest() {
+                g.latest_thumb(a.max_w, a.max_h).ok()
+            } else {
+                self.cache.get(key).and_then(|tex| g.read_thumb(tex, a.max_w, a.max_h).ok())
+            };
+            if let Some(t) = t {
+                out.push((id, t));
+            }
+        }
+        out
     }
 
     fn ensure(&mut self, geo: Geo) -> Result<(), String> {
