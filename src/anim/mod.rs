@@ -99,7 +99,8 @@ struct ThumbArgs {
     active: usize,
     max_w: i32,
     max_h: i32,
-    reply: Sender<Vec<(usize, Thumb)>>,
+    /// One message for each finished picture. The worker drops the sender at the end.
+    reply: Sender<(usize, Thumb)>,
 }
 
 struct Worker {
@@ -201,7 +202,13 @@ impl Animator {
         if w.tx.send(Cmd::Thumbs(Box::new(args))).is_err() {
             return Vec::new();
         }
-        rx.recv_timeout(Duration::from_millis(THUMB_TIMEOUT_MS)).unwrap_or_default()
+        // Take the pictures that come in time. A late picture is lost, the others stay.
+        let deadline = Instant::now() + Duration::from_millis(THUMB_TIMEOUT_MS);
+        let mut out = Vec::new();
+        while let Ok(t) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            out.push(t);
+        }
+        out
     }
 
     pub fn invalidate(&mut self, name: &str, ws: Option<usize>) {
@@ -316,7 +323,7 @@ fn worker_main(rx: Receiver<Cmd>) {
                     };
                 }
                 Cmd::Thumbs(a) => {
-                    let _ = a.reply.send(st.thumbs(&a));
+                    st.thumbs(&a);
                 }
             }
         }
@@ -341,26 +348,28 @@ impl State {
 
     /// Small pictures for the overview. It never changes the cache order that matters for a slide
     /// (a read only makes an entry the most recent one).
-    fn thumbs(&mut self, a: &ThumbArgs) -> Vec<(usize, Thumb)> {
-        let mut out = Vec::new();
-        let Some(g) = self.gfx.as_mut() else { return out };
-        // While a slide runs, `latest` belongs to the slide: use the cache only.
-        let live_ok = self.active.is_none();
-        if live_ok {
-            let _ = g.grab(if g.has_latest() { 0 } else { 100 });
+    fn thumbs(&mut self, a: &ThumbArgs) {
+        // While a slide runs, the worker must not stall: no pictures (the cards show placeholders).
+        // The caller sees the closed channel at once.
+        if self.active.is_some() {
+            return;
         }
+        let Some(g) = self.gfx.as_mut() else { return };
+        let _ = g.grab(if g.has_latest() { 0 } else { 100 });
         for &id in &a.ids {
             let key = SnapKey { ws: id, width: g.w, height: g.h };
-            let t = if id == a.active && live_ok && g.has_latest() {
+            let t = if id == a.active && g.has_latest() {
                 g.latest_thumb(a.max_w, a.max_h).ok()
             } else {
                 self.cache.get(key).and_then(|tex| g.read_thumb(tex, a.max_w, a.max_h).ok())
             };
-            if let Some(t) = t {
-                out.push((id, t));
+            // Send each picture at once: a late reader still gets the first ones.
+            if let Some(t) = t
+                && a.reply.send((id, t)).is_err()
+            {
+                return;
             }
         }
-        out
     }
 
     fn ensure(&mut self, geo: Geo) -> Result<(), String> {

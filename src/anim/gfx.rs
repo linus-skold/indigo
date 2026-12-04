@@ -45,6 +45,8 @@ pub struct Gfx {
     pub old: ID3D11Texture2D,
     pub new: ID3D11Texture2D,
     scratch: ID3D11Texture2D,
+    /// CPU-readable texture that the overview reads. One for all reads.
+    staging: ID3D11Texture2D,
 }
 
 fn err<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> String {
@@ -67,6 +69,24 @@ fn make_tex(device: &ID3D11Device, w: i32, h: i32) -> Result<ID3D11Texture2D, St
     let mut t: Option<ID3D11Texture2D> = None;
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }.map_err(err("CreateTexture2D"))?;
     t.ok_or_else(|| "CreateTexture2D: no texture".to_string())
+}
+
+fn make_staging(device: &ID3D11Device, w: i32, h: i32) -> Result<ID3D11Texture2D, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w as u32,
+        Height: h as u32,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut t: Option<ID3D11Texture2D> = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }.map_err(err("staging"))?;
+    t.ok_or_else(|| "no staging texture".to_string())
 }
 
 impl Gfx {
@@ -132,6 +152,7 @@ impl Gfx {
                 old: make_tex(&device, w, h)?,
                 new: make_tex(&device, w, h)?,
                 scratch: make_tex(&device, w, h)?,
+                staging: make_staging(&device, w, h)?,
                 device,
                 ctx,
                 output,
@@ -315,24 +336,10 @@ impl Gfx {
         let scale = (max_w as f64 / self.w as f64).min(max_h as f64 / self.h as f64).min(1.0);
         let (tw, th) = (((self.w as f64 * scale) as i32).max(1), ((self.h as f64 * scale) as i32).max(1));
         unsafe {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: self.w as u32,
-                Height: self.h as u32,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut st: Option<ID3D11Texture2D> = None;
-            self.device.CreateTexture2D(&desc, None, Some(&mut st)).map_err(err("staging"))?;
-            let st = st.ok_or("no staging texture")?;
-            self.ctx.CopyResource(&st, src);
+            let st = &self.staging;
+            self.ctx.CopyResource(st, src);
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            self.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).map_err(err("Map"))?;
+            self.ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m)).map_err(err("Map"))?;
             let mut out = vec![0u8; (tw * th * 4) as usize];
             // Up to 4 x 4 samples for each target pixel.
             let (fx, fy) = (self.w as f64 / tw as f64, self.h as f64 / th as f64);
@@ -358,7 +365,7 @@ impl Gfx {
                     out[o + 3] = 255;
                 }
             }
-            self.ctx.Unmap(&st, 0);
+            self.ctx.Unmap(st, 0);
             Ok(Thumb { w: tw, h: th, bgra: out })
         }
     }

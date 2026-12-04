@@ -186,6 +186,22 @@ pub fn key_action(sel: usize, count: usize, cols: usize, key: Key) -> KeyAction 
     }
 }
 
+/// The workspace number (from 1) of a stable workspace id, or None if the workspace is gone.
+/// `ids` are the ids of the workspaces now, in order.
+pub fn number_of(ids: &[usize], id: usize) -> Option<usize> {
+    ids.iter().position(|&i| i == id).map(|p| p + 1)
+}
+
+/// Put an overview number and a value in one message parameter (64-bit).
+pub fn pack(seq: u32, val: u32) -> usize {
+    (((seq as u64) << 32) | val as u64) as usize
+}
+
+/// The reverse of `pack`: (number of the overview, value).
+pub fn unpack(wp: usize) -> (u32, u32) {
+    ((wp as u64 >> 32) as u32, wp as u64 as u32)
+}
+
 /// Shorten a title to at most `max` characters. The end becomes "...". Control characters
 /// become spaces.
 pub fn shorten(title: &str, max: usize) -> String {
@@ -327,6 +343,22 @@ mod tests {
         assert_eq!(key_action(0, 5, 3, Esc), KeyAction::Close);
         assert_eq!(key_action(0, 0, 1, Enter), KeyAction::Nothing);
         assert_eq!(key_action(0, 0, 1, Esc), KeyAction::Close);
+    }
+
+    #[test]
+    fn id_to_number_follows_removed_workspaces() {
+        // The overview showed ids 5, 7, 9. Workspace 7 was removed: 9 is number 2 now.
+        assert_eq!(number_of(&[5, 9], 9), Some(2));
+        assert_eq!(number_of(&[5, 9], 5), Some(1));
+        assert_eq!(number_of(&[5, 9], 7), None);
+        assert_eq!(number_of(&[], 7), None);
+    }
+
+    #[test]
+    fn pack_round_trips() {
+        assert_eq!(unpack(pack(7, 3)), (7, 3));
+        assert_eq!(unpack(pack(u32::MAX, u32::MAX)), (u32::MAX, u32::MAX));
+        assert_eq!(unpack(pack(0, 1)), (0, 1));
     }
 
     #[test]

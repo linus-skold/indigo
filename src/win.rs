@@ -25,6 +25,7 @@ use crate::hide::{self, Backend, CloakError};
 use crate::model::{self, Action, Hwnd, Model};
 use crate::overlay::Overlay;
 use crate::overview::{self, CardData, WM_OV_CLOSE, WM_OV_PICK, WinRow};
+use crate::ovlayout;
 use crate::shell;
 use crate::util::{self, HiddenEntry, Method};
 
@@ -106,6 +107,8 @@ struct OverviewState {
     monitor: String,
     /// The window that had the focus before the overview opened.
     prev_fg: Option<Hwnd>,
+    /// The number of this overview. A message with another number is stale.
+    seq: u32,
 }
 
 fn hw(h: Hwnd) -> HWND {
@@ -916,12 +919,12 @@ impl App {
         }
     }
     fn refresh_monitors(&mut self) {
+        // The old overview shows the old geometry. Close it also if the monitor list is empty.
+        self.close_overview(false);
         let names: Vec<String> = enum_monitors().into_iter().filter_map(monitor_name).collect();
         if names.is_empty() {
             return;
         }
-        // The old overview shows the old geometry.
-        self.close_overview(false);
         self.apply(|m| m.set_monitors(&names));
         self.scan();
         // New geometry: drop the old animation workers and snapshots, then prepare the new ones.
@@ -1169,14 +1172,14 @@ impl App {
                     .filter(|&h| alive(h))
                     .map(|h| WinRow { hwnd: h, title: overview::title_of(hw(h)), icon: overview::icon_of(hw(h)) })
                     .collect();
-                CardData { number: n, active: n == active, thumb, windows }
+                CardData { number: n, id: ids.get(n - 1).copied().unwrap_or(0), active: n == active, thumb, windows }
             })
             .collect();
         let fg = unsafe { GetForegroundWindow() };
         let prev_fg = (!fg.0.is_null() && !overview::is_window(fg)).then(|| id_of(fg));
         let main = hw(MAIN_HWND.load(Ordering::SeqCst));
-        if overview::show(overview::Open { main, area, dpi: dx, cards, selected: active - 1 }) {
-            self.overview = Some(OverviewState { monitor: mon, prev_fg });
+        if let Some(seq) = overview::show(overview::Open { main, area, dpi: dx, cards, selected: active - 1 }) {
+            self.overview = Some(OverviewState { monitor: mon, prev_fg, seq });
         }
     }
 
@@ -1191,25 +1194,43 @@ impl App {
 
     /// The user chose a workspace in the overview. `target` is a window to focus, or 0. The switch
     /// uses the same path as the hotkey: `switch` (model, `apply`, slide, focus after user action).
-    fn overview_pick(&mut self, ws: usize, target: Hwnd) {
+    /// `seq` is the number of the overview that sent the pick. `id` is the stable workspace id:
+    /// the numbers can change while the overview is open.
+    fn overview_pick(&mut self, seq: u32, id: usize, target: Hwnd) {
+        if self.overview.as_ref().is_none_or(|s| s.seq != seq) {
+            return; // a stale message of an older overview
+        }
         overview::close();
         let Some(st) = self.overview.take() else { return };
         self.prune_dead();
+        // The overview hid itself, so Windows chose a foreground window. Give the focus back to the
+        // old window first, as the hotkey path has it. Then `focus_after_user_action` decides for the
+        // picked workspace. `last_switch` stops `on_hidden_activated` from a second switch.
+        self.last_switch = Some(Instant::now());
+        if let Some(p) = st.prev_fg
+            && alive(p)
+            && !self.model.is_hidden(p)
+        {
+            focus(p);
+        }
         let target = (target != 0 && alive(target) && self.model.monitor_of(target) == Some(st.monitor.as_str())).then_some(target);
-        // The numbers can change after a dead window: trust the window, not the old number.
-        let ws = target.and_then(|t| self.model.workspace_of(t)).unwrap_or(ws);
-        let before = self.model.active(&st.monitor);
+        let ids: Vec<usize> = (1..=self.model.workspace_count(&st.monitor)).filter_map(|n| self.model.workspace_id(&st.monitor, n)).collect();
+        // A window row: its workspace now. A card: the number of the id now. If the workspace is
+        // gone, this is a close, and the old window already has the focus.
+        let ws = target.and_then(|t| self.model.workspace_of(t)).or_else(|| ovlayout::number_of(&ids, id));
+        let Some(ws) = ws else { return };
         self.switch(&st.monitor, ws);
-        let changed = before != self.model.active(&st.monitor);
-        match target {
-            Some(t) if is_visible(t) => focus(t),
-            // Same workspace and no window: this is a close. The old window gets the focus back.
-            None if !changed => {
-                if let Some(p) = st.prev_fg {
-                    focus(p);
-                }
-            }
-            _ => {}
+        if let Some(t) = target
+            && is_visible(t)
+        {
+            focus(t);
+        }
+    }
+
+    /// The overview with number `seq` closed (a message). A stale message does nothing.
+    fn overview_closed(&mut self, seq: u32, restore: bool) {
+        if self.overview.as_ref().is_some_and(|s| s.seq == seq) {
+            self.close_overview(restore);
         }
     }
 
@@ -1423,13 +1444,15 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 LRESULT(0)
             }
             WM_OV_PICK => {
-                if !with_app(|app| app.overview_pick(wp.0, lp.0)) {
+                let (seq, id) = ovlayout::unpack(wp.0);
+                if !with_app(|app| app.overview_pick(seq, id as usize, lp.0)) {
                     repost(WM_OV_PICK, wp.0, lp.0);
                 }
                 LRESULT(0)
             }
             WM_OV_CLOSE => {
-                if !with_app(|app| app.close_overview(wp.0 != 0)) {
+                let (seq, restore) = ovlayout::unpack(wp.0);
+                if !with_app(|app| app.overview_closed(seq, restore != 0)) {
                     repost(WM_OV_CLOSE, wp.0, lp.0);
                 }
                 LRESULT(0)

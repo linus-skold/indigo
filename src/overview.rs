@@ -19,11 +19,15 @@ use windows::core::w;
 use crate::anim::Thumb;
 use crate::ovlayout::{self as lay, Grid, Key, KeyAction, Rect as R};
 
-/// To the main window: the user chose a workspace. wParam: workspace number (from 1).
-/// lParam: a window to focus, or 0.
+/// To the main window: the user chose a workspace. wParam: `lay::pack(seq, id)` with the stable
+/// workspace id. lParam: a window to focus, or 0.
 pub const WM_OV_PICK: u32 = WM_APP + 8;
-/// To the main window: the overview closed. wParam: 1 = give the focus back to the old window.
+/// To the main window: the overview closed. wParam: `lay::pack(seq, restore)`, restore = 1 means
+/// give the focus back to the old window.
 pub const WM_OV_CLOSE: u32 = WM_APP + 9;
+
+/// Number of the last overview that opened. A message of an older overview is stale.
+static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 const ALPHA: u8 = 240;
 const BG: u32 = 0x0018_1818;
@@ -44,8 +48,10 @@ pub struct WinRow {
 }
 
 pub struct CardData {
-    /// Workspace number (from 1).
+    /// Workspace number (from 1) when the overview opened. Only for the display.
     pub number: usize,
+    /// Stable workspace id. A pick uses this, because the numbers can change while the overview is open.
+    pub id: usize,
     pub active: bool,
     pub thumb: Option<Thumb>,
     pub windows: Vec<WinRow>,
@@ -62,6 +68,7 @@ pub struct Open {
 }
 
 struct View {
+    seq: u32,
     main: HWND,
     dpi: u32,
     aspect: f64,
@@ -140,8 +147,9 @@ pub fn thumb_size(count: usize, area: RECT, dpi: u32) -> (i32, i32) {
     (t.w, t.h)
 }
 
-/// Show the overview over `open.area` and take the foreground. Returns false if it cannot open.
-pub fn show(open: Open) -> bool {
+/// Show the overview over `open.area` and take the foreground. Returns the number of this
+/// overview, or None if it cannot open (also if it cannot take the foreground).
+pub fn show(open: Open) -> Option<u32> {
     let h = match hwnd() {
         Some(h) => h,
         None => match create() {
@@ -151,28 +159,32 @@ pub fn show(open: Open) -> bool {
             }
             Err(e) => {
                 log::error!("cannot make the overview window: {e}");
-                return false;
+                return None;
             }
         },
     };
     let (w, hgt) = (open.area.right - open.area.left, open.area.bottom - open.area.top);
     if w <= 0 || hgt <= 0 || open.cards.is_empty() {
-        return false;
+        return None;
     }
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst).wrapping_add(1);
     let aspect = hgt as f64 / w as f64;
     let grid = lay::card_grid(open.cards.len(), w, hgt, open.dpi, aspect);
     let selected = open.selected.min(open.cards.len() - 1);
-    VIEW.with(|v| *v.borrow_mut() = Some(View { main: open.main, dpi: open.dpi, aspect, cards: open.cards, grid, selected }));
+    VIEW.with(|v| *v.borrow_mut() = Some(View { seq, main: open.main, dpi: open.dpi, aspect, cards: open.cards, grid, selected }));
     unsafe {
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), open.area.left, open.area.top, w, hgt, SWP_SHOWWINDOW);
         let _ = InvalidateRect(Some(h), None, false);
         // The hotkey that opened the overview lets this call take the foreground.
         if !SetForegroundWindow(h).as_bool() {
-            log::info!("the overview cannot take the foreground");
+            // Without the foreground, the keys do not work. Do not leave a dead window on the screen.
+            log::warn!("the overview cannot take the foreground: close it");
+            close();
+            return None;
         }
         let _ = SetFocus(Some(h));
     }
-    true
+    Some(seq)
 }
 
 /// Hide the overview and forget its data. It posts nothing.
@@ -185,13 +197,13 @@ pub fn close() {
     }
 }
 
-/// Close the overview and tell the main window.
-fn finish(msg: u32, wp: usize, lp: isize) {
-    let main = VIEW.with(|v| v.borrow().as_ref().map(|v| v.main));
+/// Close the overview and tell the main window. `val` is the id (pick) or the restore flag (close).
+fn finish(msg: u32, val: usize, lp: isize) {
+    let info = VIEW.with(|v| v.borrow().as_ref().map(|v| (v.main, v.seq)));
     close();
-    if let Some(m) = main {
+    if let Some((m, seq)) = info {
         unsafe {
-            let _ = PostMessageW(Some(m), msg, WPARAM(wp), LPARAM(lp));
+            let _ = PostMessageW(Some(m), msg, WPARAM(lay::pack(seq, val as u32)), LPARAM(lp));
         }
     }
 }
@@ -260,7 +272,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 match act {
                     Some(KeyAction::Select(i)) => select(h, i),
                     Some(KeyAction::Switch(i)) => {
-                        let n = VIEW.with(|v| v.borrow().as_ref().and_then(|v| v.cards.get(i).map(|c| c.number)));
+                        let n = VIEW.with(|v| v.borrow().as_ref().and_then(|v| v.cards.get(i).map(|c| c.id)));
                         if let Some(n) = n {
                             finish(WM_OV_PICK, n, 0);
                         }
@@ -321,7 +333,7 @@ fn select(h: HWND, i: usize) {
     }
 }
 
-/// The card and the window row at a point: (workspace number, window or 0).
+/// The card and the window row at a point: (workspace id, window or 0).
 fn hit(x: i32, y: i32) -> Option<(usize, isize)> {
     VIEW.with(|v| {
         let v = v.borrow();
@@ -331,7 +343,7 @@ fn hit(x: i32, y: i32) -> Option<(usize, isize)> {
         let inner = lay::inner(v.grid.cards[i], v.dpi, v.aspect);
         let (shown, _) = lay::rows_plan(card.windows.len());
         let target = lay::hit_row(inner.list, shown, v.dpi, x, y).map_or(0, |r| card.windows[r].hwnd);
-        Some((card.number, target))
+        Some((card.id, target))
     })
 }
 
